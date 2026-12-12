@@ -295,17 +295,15 @@ class PenFill(inkex.EffectExtension):
             outline=opt.outline,
             shape_offset=shape_offset,
             fill_ring_gaps=opt.fill_ring_gaps,
-            ring_fit_tol=fit_tol,
         )
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))
 
-        # Preserve rings and open gap lines as independent strokes.
+        # Keep closed concentric rings as distinct strokes, even if their
+        # start points are close enough for the optimizer to join them.
         join_tol = 0.0 if concentric else JOIN_TOLERANCE_MM * mm
-        gap_fill = concentric and opt.fill_ring_gaps
         chains, _, stats = core.optimize_order(result.chains, join_tol)
-        d = core.chains_to_path_d(chains, smooth=result.smooth,
-                                  fit_tol=fit_tol, smooth_open=not gap_fill)
+        d = core.chains_to_path_d(chains, smooth=result.smooth, fit_tol=fit_tol)
         if not d:
             return None
 
