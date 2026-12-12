@@ -269,6 +269,53 @@ class TestConcentric:
         res = core.generate_fill(region, "spiral", 0.8, 0.8)
         assert 2 <= len(res.chains) <= 3      # one chain per lobe
 
+    @staticmethod
+    def split_gap_fill(region, pen, spacing):
+        res = core.generate_fill(region, "concentric", pen, spacing,
+                                 fill_ring_gaps=True)
+        rings = [ch for ch in res.chains if ch[0] == ch[-1]]
+        lines = [ch for ch in res.chains if ch[0] != ch[-1]]
+        # Every stroke stays inside and clear of the rings.
+        for line in lines:
+            assert all(region.segment_inside(a, b) for a, b in zip(line, line[1:]))
+            for p in line:
+                assert all(dist_to_polyline(p, r) > 0.55 * spacing for r in rings)
+        return rings, lines
+
+    @pytest.mark.parametrize("angle", [0, math.pi / 6])
+    def test_gap_line_covers_narrow_bridge(self, angle):
+        bridge = [(-10.5, 0), (10.5, 0), (10.5, 11), (1.4, 11),
+                  (1.4, 30), (10.5, 30), (10.5, 41), (-10.5, 41),
+                  (-10.5, 30), (-1.4, 30), (-1.4, 11), (-10.5, 11)]
+        region = core.Region([core.rotate_points(bridge, angle)])
+        plain = core.generate_fill(region, "concentric", 1, 1).chains
+        rings, lines = self.split_gap_fill(region, 1, 1)
+        assert all(ring in plain for ring in rings)
+        line = max(lines, key=core.polyline_length)
+        xy = core.rotate_points(line, -angle)
+        assert min(y for _, y in xy) < 12
+        assert max(y for _, y in xy) > 29
+        assert all(abs(x) < 0.2 for x, _ in xy)
+
+    @pytest.mark.parametrize("spacing, expected_lines", [(1, 2), (1.8, 0)])
+    def test_ring_gaps_respect_holes_and_spacing(self, spacing, expected_lines):
+        outer = [(-10, 0), (40, 0), (40, 15), (-10, 15)]
+        hole = [(0, 2.8), (30, 2.8), (30, 12.2), (0, 12.2)]
+        region = core.Region([outer, hole])
+        _, lines = self.split_gap_fill(region, 1, spacing)
+        long_lines = [ln for ln in lines if core.polyline_length(ln) > 28]
+        assert len(long_lines) == expected_lines
+
+    def test_loop_narrower_than_the_pen_becomes_one_stroke(self):
+        region = core.Region([[(0, 0), (20, 0), (20, 1.8), (0, 1.8)]])
+        plain = core.generate_fill(region, "concentric", 1, 1).chains
+        assert len(plain) == 1 and plain[0][0] == plain[0][-1]
+        rings, lines = self.split_gap_fill(region, 1, 1)
+        line, = lines
+        assert not rings
+        assert core.polyline_length(line) > 17
+        assert all(abs(y - 0.9) < 0.1 for _, y in line)
+
     def test_spiral_on_donut_is_two_strokes(self, donut):
         # rings around the hole follow the hole: one stroke spirals in
         # from the outer edge, one out from the hole (v2.0 gave 9)

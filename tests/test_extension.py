@@ -227,3 +227,78 @@ def test_density_from_fill_darker_is_denser(tmp_path):
     dark = total_len(FIXTURE)                       # red, lum 0.30
     light = total_len(light_fixture)                # light grey, lum 0.80
     assert dark > light * 1.5
+
+
+def test_concentric_gap_checkbox_adds_open_svg_subpaths(tmp_path):
+    source = FIXTURE.replace(
+        '<g id="extras">',
+        '<path id="arms" d="M 30,8 H 34.7 V 20.5 H 44.85 V 40 H 34.7 '
+        'V 52.5 H 30 V 40 H 19.85 V 20.5 H 30 Z"/><g id="extras">')
+    args = ["--fill_mode=concentric", "--pen_size=1.0"]
+    before, _ = run_extension(tmp_path, args, ids=("arms",), source=source)
+    after, _ = run_extension(tmp_path, args + ["--fill_ring_gaps=true"],
+                             ids=("arms",), source=source)
+    pattern = r'label="penfill concentric arms"[^>]*>\s*<path[^>]*d="([^"]+)"'
+    rings = re.search(pattern, before)[1].split("M ")[1:]
+    subpaths = re.search(pattern, after)[1].split("M ")[1:]
+    assert all(path.strip().endswith("Z") for path in rings)
+    closed = [path for path in subpaths if path.strip().endswith("Z")]
+    lines = [path for path in subpaths if not path.strip().endswith("Z")]
+    assert 0 < len(rings) - len(closed) <= 1    # at most a thin centre loop
+    assert len(lines) >= 2                        # one down each arm
+
+
+def test_concentric_gap_strokes_clear_the_emitted_rings(tmp_path):
+    from inkex import Path
+    from inkex.bezier import cspsubdiv
+
+    source = FIXTURE.replace(
+        '<g id="extras">',
+        '<path id="arms" d="M 91.879139,20.581232 V 49.53192 H 65.469232 '
+        'V 94.681097 H 91.879139 V 123.63128 H 99.934314 V 94.681097 '
+        'H 123.3706 V 49.53192 H 99.934314 V 20.581232 Z"/>'
+        '<path id="bridge" d="M 133.94428,20.607011 V 48.132463 H 156.2933 '
+        'V 94.643319 H 133.94428 V 122.16877 H 185.82897 V 94.643319 '
+        'H 163.48046 V 48.132463 H 185.82897 V 20.607011 Z"/>'
+        '<g id="extras">')
+    spacing = 2.3 * 1.3
+    svg, _ = run_extension(
+        tmp_path, ["--fill_mode=concentric", "--pen_size=2.3", "--spacing_factor=1.3",
+                   "--outline=true", "--fill_ring_gaps=true"],
+        ids=("arms", "bridge"), source=source)
+
+    for shape in ("arms", "bridge"):
+        path_data = re.search(rf'label="penfill concentric {shape}"[^>]*>'
+                              r'\s*<path[^>]*d="([^"]+)"', svg)[1]
+        edges, gaps = [], []
+        for path in Path(path_data).break_apart():
+            points = path.to_superpath()
+            cspsubdiv(points, 0.001)
+            points = [tuple(node[1]) for node in points[0]]
+            if path[-1].letter.upper() == "Z":
+                edges.extend(zip(points, points[1:]))
+            else:
+                gaps.append(points)
+        # A stroke runs down each narrow arm / the bridge, on its centreline.
+        tall = [gap for gap in gaps if abs(gap[-1][1] - gap[0][1]) > 20]
+        if shape == "bridge":
+            gap, = tall
+            assert max(abs(x - 159.887) for x, _ in gap) < 0.15
+        else:
+            assert len(tall) == 2
+            assert all(abs(x - 95.907) < 0.15 for gap in tall for x, _ in gap)
+        for gap in gaps:
+            for a, b in zip(gap, gap[1:]):
+                count = int(seg_dist(a, b, b) / 0.1) + 1
+                for i in range(count + 1):
+                    t = i / count
+                    p = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+                    assert all(seg_dist(p, u, v) > 0.55 * spacing for u, v in edges)
+
+
+def seg_dist(p, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    seg2 = dx * dx + dy * dy
+    t = 0.0 if seg2 < 1e-12 else max(0.0, min(1.0, (
+        (p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / seg2))
+    return ((p[0] - a[0] - t * dx) ** 2 + (p[1] - a[1] - t * dy) ** 2) ** 0.5
