@@ -3,6 +3,7 @@ document) and check the emitted document. Requires the `inkex` package
 (pip install inkex — no Inkscape installation needed)."""
 
 import io
+import math
 import os
 import re
 import subprocess
@@ -80,7 +81,7 @@ def test_mode_produces_fill_in_bbox(tmp_path, mode):
         assert 8.0 <= x <= 62.0 and 13.0 <= y <= 67.0
 
 
-def concentric_subpaths(tmp_path, d, pen, spacing, connect=True):
+def concentric_path(tmp_path, d, pen, spacing, connect=True):
     source = ('<svg xmlns="http://www.w3.org/2000/svg" '
               'width="210mm" height="297mm" viewBox="0 0 210 297">'
               f'<path id="shape" d="{d}"/></svg>')
@@ -92,7 +93,11 @@ def concentric_subpaths(tmp_path, d, pen, spacing, connect=True):
     root = inkex.load_svg(io.BytesIO(svg.encode())).getroot()
     groups = root.xpath('//*[@data-penfill-source="shape"]')
     assert len(groups) == 1, stderr
-    path = groups[0][0]
+    return groups[0][0]
+
+
+def concentric_subpaths(tmp_path, d, pen, spacing, connect=True):
+    path = concentric_path(tmp_path, d, pen, spacing, connect)
     subpaths = path.path.to_superpath()
     assert path.get("d").count("Z") == len(subpaths)
     inkex.bezier.cspsubdiv(subpaths, 0.001)
@@ -101,6 +106,30 @@ def concentric_subpaths(tmp_path, d, pen, spacing, connect=True):
 
 BENT_STRIP = ("m 4.6213354,1.2543043 -2.634766,2.634766 V 8.840242 "
               "h 0.951172 V 4.2816483 l 2.355469,-2.355469 z")
+
+
+def test_concentric_ellipse_has_smooth_nodes(tmp_path):
+    d = "M 15,70 A 5,64 0 1 1 5,70 A 5,64 0 1 1 15,70 Z"
+    path = concentric_path(tmp_path, d, 0.3, 10 / 3)
+    rings = 0
+    for command in path.path:
+        if command.letter == "M":
+            start = command.args
+            curves = []
+        elif command.letter == "C":
+            curves.append(command.args)
+        else:
+            assert command.letter == "Z"
+            assert curves[-1][4:] == start
+            for current, following in zip(curves, curves[1:] + curves[:1]):
+                x, y = current[4:]
+                ix, iy = x - current[2], y - current[3]
+                ox, oy = following[0] - x, following[1] - y
+                assert math.hypot(ix, iy) > 0 and math.hypot(ox, oy) > 0
+                assert ix * ox + iy * oy > 0
+                assert abs(ix * oy - iy * ox) < 1e-4 * math.hypot(ix, iy) * math.hypot(ox, oy)
+            rings += 1
+    assert rings >= 5
 
 
 @pytest.mark.parametrize("pen,spacing", [(0.05, 2.0), (0.1, 1.0)])

@@ -959,10 +959,37 @@ def _ring_perimeter(loop):
     return polyline_length(loop) + _dist(loop[-1], loop[0])
 
 
-def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None):
+def _smooth_ring(loop, perimeter, radius):
+    """Round a closed contour with a short, periodic arc-length filter."""
+    count = max(8, math.ceil(2.0 * perimeter / radius))
+    step = perimeter / count
+    samples = []
+    start = 0.0
+    for a, b in zip(loop, loop[1:] + loop[:1]):
+        length = _dist(a, b)
+        end = start + length
+        while len(samples) < count and len(samples) * step < end:
+            t = (len(samples) * step - start) / length
+            samples.append((a[0] + (b[0] - a[0]) * t,
+                            a[1] + (b[1] - a[1]) * t))
+        start = end
+
+    # Two passes of the same three-point average give binomial weights.
+    # Sampling at equal distances keeps the filter uniform across grid cells.
+    for _ in range(2):
+        samples = [((a[0] + 2.0 * b[0] + c[0]) * 0.25,
+                    (a[1] + 2.0 * b[1] + c[1]) * 0.25)
+                   for a, b, c in zip(samples[-1:] + samples[:-1], samples,
+                                      samples[1:] + samples[:1])]
+    return samples
+
+
+def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None,
+                     *, smooth_radius=0.0):
     """All iso-rings at levels start, start+spacing, ... grouped per level.
     Returns list of levels, each a list of loops.
 
+    A positive smooth_radius rounds inner contours before simplification.
     Near a ridge, a contour can fragment into sub-cell loops while other
     parts of the shape still have room for many rings. Cull the small loops
     individually and keep extracting the deeper contours."""
@@ -975,10 +1002,17 @@ def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None):
     def extract(level, cells):
         loops = []
         for loop in marching_squares(df, level, cells):
-            if (_ring_perimeter(loop) < min_perimeter
-                    or abs(signed_area(loop)) < min_area):
+            perimeter = _ring_perimeter(loop)
+            if perimeter < min_perimeter or abs(signed_area(loop)) < min_area:
                 continue
-            loop = simplify_polyline(loop, simplify_tol, closed=True)
+            tol = simplify_tol
+            # Preserve the outside pass, which sets the clearance to the
+            # outline. Keep the filter at pen scale even on a coarsened grid.
+            if level > start and smooth_radius >= df.cell * 0.5:
+                loop = _smooth_ring(loop, perimeter, smooth_radius)
+                # Retain the samples around narrow turns for tangent fitting.
+                tol = min(tol, smooth_radius * 0.0125)
+            loop = simplify_polyline(loop, tol, closed=True)
             if len(loop) >= 3:
                 loops.append(loop)
         return loops
@@ -1569,28 +1603,47 @@ def _fit_error(pts, first, last, bez, u):
     return math.sqrt(max_d2), max(first + 1, min(last - 1, split))
 
 
+def _bounded_handle(tangent, chord, tol):
+    """A chord-length handle shortened to keep its normal offset within tol."""
+    length = math.hypot(*chord) / 3.0
+    offset = abs(chord[0] * tangent[1] - chord[1] * tangent[0]) / 3.0
+    if offset > tol:
+        length *= tol / offset
+    return _vmul(tangent, length)
+
+
 def _fit_recursive(pts, first, last, t1, t2, tol, depth=0):
     n = last - first + 1
-    if n < 2:
-        return []
+    if n == 2:
+        a, b = pts[first], pts[last]
+        # Shorten the handles to stay within tolerance of the chord while
+        # sharing a tangent with the curves on either side.
+        chord = _vsub(b, a)
+        return [(a, _vadd(a, _bounded_handle(t1, chord, tol)),
+                 _vadd(b, _bounded_handle(t2, chord, tol)), b)]
 
-    u = _chord_param(pts, first, last)
-    bez = _generate_bezier(pts, first, last, u, t1, t2)
-    err, split = _fit_error(pts, first, last, bez, u)
-    if err <= tol:
-        return [bez]
+    if depth < 24:
+        u = _chord_param(pts, first, last)
+        bez = _generate_bezier(pts, first, last, u, t1, t2)
+        err, split = _fit_error(pts, first, last, bez, u)
+        if err <= tol:
+            return [bez]
+    else:
+        split = (first + last) // 2
 
-    if n == 2 or depth > 24:
-        return [
-            (pts[first + i], pts[first + i], pts[first + i + 1], pts[first + i + 1])
-            for i in range(n - 1)
-        ]
-
-    t_mid = _vunit(_vsub(pts[split - 1], pts[split + 1]))
+    t_mid = _fit_tangent(pts[split - 1], pts[split], pts[split + 1])
     return (
-        _fit_recursive(pts, first, split, t1, t_mid, tol, depth + 1)
-        + _fit_recursive(pts, split, last, _vneg(t_mid), t2, tol, depth + 1)
+        _fit_recursive(pts, first, split, t1, _vneg(t_mid), tol, depth + 1)
+        + _fit_recursive(pts, split, last, t_mid, t2, tol, depth + 1)
     )
+
+
+def _fit_tangent(before, point, after):
+    # Bisect the two directions so a long edge cannot pull the tangent
+    # backwards along a much shorter neighbour.
+    incoming = _vunit(_vsub(point, before))
+    outgoing = _vunit(_vsub(after, point))
+    return _vunit(_vadd(incoming, outgoing))
 
 
 def fit_beziers(points, tol, closed=False):
@@ -1599,11 +1652,17 @@ def fit_beziers(points, tol, closed=False):
     so the join stays smooth."""
     if len(points) < 2:
         return []
-    if len(points) == 2:
-        P0, P3 = points
-        return [(P0, P0, P3, P3)]
+    tol = max(0.0, tol)
+    cleaned = [points[0]]
+    for point in points[1:]:
+        if _dist(cleaned[-1], point) > EPS:
+            cleaned.append(point)
+    points = cleaned
+    if len(points) < 2:
+        return []
     if closed and len(points) >= 3:
-        t1 = _vunit(_vsub(points[1], points[-2]))
+        points[-1] = points[0]
+        t1 = _fit_tangent(points[-2], points[0], points[1])
         t2 = _vneg(t1)
     else:
         t1 = _vunit(_vsub(points[1], points[0]))
@@ -1628,13 +1687,15 @@ def chains_to_path_d(chains, smooth=False, fit_tol=0.05, *, smooth_open=True):
         if len(ch) < 2:
             continue
         closed = len(ch) > 3 and _dist(ch[0], ch[-1]) <= EPS
-        parts.append("M {:.4f},{:.4f}".format(ch[0][0], ch[0][1]))
         if smooth and len(ch) >= 3 and (closed or smooth_open):
+            # Keep short handles distinct from their nodes after rounding.
+            parts.append("M {:.8f},{:.8f}".format(*ch[0]))
             for _, P1, P2, P3 in fit_beziers(ch, fit_tol, closed=closed):
                 parts.append(
-                    "C {:.4f},{:.4f} {:.4f},{:.4f} {:.4f},{:.4f}".format(
+                    "C {:.8f},{:.8f} {:.8f},{:.8f} {:.8f},{:.8f}".format(
                         P1[0], P1[1], P2[0], P2[1], P3[0], P3[1]))
         else:
+            parts.append("M {:.4f},{:.4f}".format(*ch[0]))
             for x, y in ch[1:]:
                 parts.append("L {:.4f},{:.4f}".format(x, y))
         if closed:
@@ -1746,8 +1807,12 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
         if df.max_value() <= (edge_gap if gap_fill else start):
             return too_small
         if mode in ("concentric", "spiral"):
+            # Keep the smoothing local to each inset and at pen scale when
+            # the rings are spaced far apart.
+            radius = min(spacing * 0.6, 2.0 * pen_width)
             levels = concentric_rings(df, spacing, start,
-                                      min_perimeter=pen_width * 2.0)
+                                      min_perimeter=pen_width * 2.0,
+                                      smooth_radius=radius if mode == "concentric" else 0.0)
             if mode == "concentric":
                 # bake the closure into the points so rings survive
                 # re-ordering / reversal in the optimizer intact

@@ -300,9 +300,11 @@ class PenFill(inkex.EffectExtension):
         join_tol = 0.0 if concentric else JOIN_TOLERANCE_MM * mm
         gap_fill = concentric and opt.fill_ring_gaps
         chains, _, stats = core.optimize_order(result.chains, join_tol)
+        fit_tol = max(pen * 0.08, 0.005)
+        if concentric:
+            fit_tol = min(fit_tol, spacing * 0.08)
         d = core.chains_to_path_d(chains, smooth=result.smooth,
-                                  fit_tol=max(pen * 0.08, 0.005),
-                                  smooth_open=not gap_fill)
+                                  fit_tol=fit_tol, smooth_open=not gap_fill)
         if not d:
             return None
 

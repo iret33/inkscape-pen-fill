@@ -264,6 +264,21 @@ class TestConcentric:
         # rings at 1,3,5,...,19 → 10 levels, give or take the ridge guard
         assert 9 <= len(levels) <= 11
 
+    def test_elongated_ellipse_inner_tips_are_rounded(self):
+        region = core.Region([[(5 * x, 64 * y) for x, y in circle(0, 0, 1, n=720)]])
+        pen, spacing = 0.3, 1.0
+        df = core.DistanceField.build(region, min(spacing / 3, pen / 1.5))
+        raw_levels = core.concentric_rings(df, spacing, pen / 2, min_perimeter=2 * pen)
+        fill = core.generate_fill(region, "concentric", pen, spacing)
+        assert len(fill.chains) == len(raw_levels) >= 5
+
+        raw_tips = [max(y for _, y in level[0]) for level in raw_levels]
+        tips = [max(y for _, y in chain) for chain in fill.chains]
+        assert tips[0] == pytest.approx(raw_tips[0])
+        for raw_tip, tip in zip(raw_tips[1:], tips[1:]):
+            # Round the narrow tip without shifting it by a full pen width.
+            assert 0.1 * pen < raw_tip - tip < pen
+
     def test_split_at_waist(self):
         region = core.Region([dumbbell()])
         res = core.generate_fill(region, "spiral", 0.8, 0.8)
