@@ -2,6 +2,8 @@
 document) and check the emitted document. Requires the `inkex` package
 (pip install inkex — no Inkscape installation needed)."""
 
+import io
+import math
 import os
 import re
 import subprocess
@@ -9,7 +11,7 @@ import sys
 
 import pytest
 
-pytest.importorskip("inkex")
+inkex = pytest.importorskip("inkex")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -77,6 +79,166 @@ def test_mode_produces_fill_in_bbox(tmp_path, mode):
     for x, y in pts:
         # donut bbox is (10,15)-(60,65); allow curve-fit slack
         assert 8.0 <= x <= 62.0 and 13.0 <= y <= 67.0
+
+
+def concentric_path(tmp_path, d, pen, spacing, connect=True):
+    source = ('<svg xmlns="http://www.w3.org/2000/svg" '
+              'width="210mm" height="297mm" viewBox="0 0 210 297">'
+              f'<path id="shape" d="{d}"/></svg>')
+    svg, stderr = run_extension(
+        tmp_path, ["--fill_mode=concentric", f"--pen_size={pen}",
+                   f"--spacing_factor={spacing}", "--outline=true",
+                   f"--connect={str(connect).lower()}"], ids=("shape",),
+        source=source)
+    root = inkex.load_svg(io.BytesIO(svg.encode())).getroot()
+    groups = root.xpath('//*[@data-penfill-source="shape"]')
+    assert len(groups) == 1, stderr
+    return groups[0][0]
+
+
+def concentric_subpaths(tmp_path, d, pen, spacing, connect=True):
+    path = concentric_path(tmp_path, d, pen, spacing, connect)
+    subpaths = path.path.to_superpath()
+    assert path.get("d").count("Z") == len(subpaths)
+    inkex.bezier.cspsubdiv(subpaths, 0.001)
+    return [[tuple(node[1]) for node in subpath] for subpath in subpaths]
+
+
+BENT_STRIP = ("m 4.6213354,1.2543043 -2.634766,2.634766 V 8.840242 "
+              "h 0.951172 V 4.2816483 l 2.355469,-2.355469 z")
+
+
+def test_concentric_ellipse_has_smooth_nodes(tmp_path):
+    d = "M 15,70 A 5,64 0 1 1 5,70 A 5,64 0 1 1 15,70 Z"
+    path = concentric_path(tmp_path, d, 0.3, 10 / 3)
+    rings = 0
+    for command in path.path:
+        if command.letter == "M":
+            start = command.args
+            curves = []
+        elif command.letter == "C":
+            curves.append(command.args)
+        else:
+            assert command.letter == "Z"
+            assert curves[-1][4:] == start
+            for current, following in zip(curves, curves[1:] + curves[:1]):
+                x, y = current[4:]
+                ix, iy = x - current[2], y - current[3]
+                ox, oy = following[0] - x, following[1] - y
+                assert math.hypot(ix, iy) > 0 and math.hypot(ox, oy) > 0
+                assert ix * ox + iy * oy > 0
+                assert abs(ix * oy - iy * ox) < 1e-4 * math.hypot(ix, iy) * math.hypot(ox, oy)
+            rings += 1
+    assert rings >= 5
+
+
+@pytest.mark.parametrize("pen,spacing", [(0.05, 2.0), (0.1, 1.0)])
+def test_concentric_curves_stay_inside_bent_strip(tmp_path, pen, spacing):
+    from penfill_core import Region, _dist_to_loop
+
+    outline = [tuple(node[1]) for node in
+               inkex.Path(BENT_STRIP).to_superpath()[0][:-1]]
+    region = Region([outline])
+    rings = concentric_subpaths(tmp_path, BENT_STRIP, pen, spacing)
+    assert len(rings) == 5
+    for ring in rings:
+        for point in ring:
+            assert region.contains(*point)
+            assert _dist_to_loop(point, outline) >= pen * 0.5 - 0.01
+
+
+def test_close_concentric_rings_stay_separate(tmp_path):
+    rings = concentric_subpaths(tmp_path, BENT_STRIP, 0.05, 0.5)
+    assert len(rings) > 10
+
+
+def test_concentric_rings_continue_in_both_lobes_after_split(tmp_path):
+    d = ("m 10.720396,6.1871119 c -5.5207679,1.4481251 -7.5297055,3.8780491 "
+         "0.935951,3.6796726 2.775928,-0.065049 -0.129694,6.8532025 "
+         "-0.472948,5.8763505 -1.122318,-3.19396 -6.9615894,-4.37116 "
+         "-6.9615894,-7.0688303 0,-2.6976702 2.9296233,-2.1704996 "
+         "3.2217156,-3.9667557 1.1223283,-6.9018898 7.4263588,0.3911316 "
+         "3.2768708,1.4795629 z")
+    rings = concentric_subpaths(tmp_path, d, 0.05, 2.0, connect=False)
+    assert any(min(y for _, y in ring) < 3 and max(y for _, y in ring) > 14
+               for ring in rings)
+    assert sum(max(y for _, y in ring) < 6.5 for ring in rings) >= 10
+    assert sum(min(y for _, y in ring) > 10 for ring in rings) >= 10
+
+
+def test_concentric_gap_checkbox_adds_open_svg_subpaths(tmp_path):
+    source = FIXTURE.replace(
+        '<g id="extras">',
+        '<path id="arms" d="M 30,8 H 33.2 V 20.5 H 44.85 V 40 H 33.2 '
+        'V 52.5 H 30 V 40 H 19.85 V 20.5 H 30 Z"/><g id="extras">')
+    args = ["--fill_mode=concentric", "--pen_size=1.0", "--spacing_factor=1.3"]
+    before, _ = run_extension(tmp_path, args, ids=("arms",), source=source)
+    after, _ = run_extension(tmp_path, args + ["--fill_ring_gaps=true"],
+                             ids=("arms",), source=source)
+    pattern = r'label="penfill concentric arms"[^>]*>\s*<path[^>]*d="([^"]+)"'
+    rings = re.search(pattern, before)[1].split("M ")[1:]
+    subpaths = re.search(pattern, after)[1].split("M ")[1:]
+    assert all(path.strip().endswith("Z") for path in rings)
+    closed = [path for path in subpaths if path.strip().endswith("Z")]
+    lines = [path for path in subpaths if not path.strip().endswith("Z")]
+    assert 0 < len(rings) - len(closed) <= 1    # a thin centre loop
+    assert len(lines) >= 2                        # one down each arm
+
+
+def test_concentric_gap_strokes_clear_the_emitted_rings(tmp_path):
+    from inkex import Path
+    from inkex.bezier import cspsubdiv
+
+    source = FIXTURE.replace(
+        '<g id="extras">',
+        '<path id="arms" d="M 91.879139,20.581232 V 49.53192 H 65.469232 '
+        'V 94.681097 H 91.879139 V 123.63128 H 99.934314 V 94.681097 '
+        'H 123.3706 V 49.53192 H 99.934314 V 20.581232 Z"/>'
+        '<path id="bridge" d="M 133.94428,20.607011 V 48.132463 H 156.2933 '
+        'V 94.643319 H 133.94428 V 122.16877 H 185.82897 V 94.643319 '
+        'H 163.48046 V 48.132463 H 185.82897 V 20.607011 Z"/>'
+        '<g id="extras">')
+    spacing = 2.3 * 1.3
+    svg, _ = run_extension(
+        tmp_path, ["--fill_mode=concentric", "--pen_size=2.3", "--spacing_factor=1.3",
+                   "--outline=true", "--fill_ring_gaps=true"],
+        ids=("arms", "bridge"), source=source)
+
+    for shape in ("arms", "bridge"):
+        path_data = re.search(rf'label="penfill concentric {shape}"[^>]*>'
+                              r'\s*<path[^>]*d="([^"]+)"', svg)[1]
+        edges, gaps = [], []
+        for path in Path(path_data).break_apart():
+            points = path.to_superpath()
+            cspsubdiv(points, 0.001)
+            points = [tuple(node[1]) for node in points[0]]
+            if path[-1].letter.upper() == "Z":
+                edges.extend(zip(points, points[1:]))
+            else:
+                gaps.append(points)
+        # A stroke runs down each narrow arm / the bridge, on its centreline.
+        tall = [gap for gap in gaps if abs(gap[-1][1] - gap[0][1]) > 20]
+        if shape == "bridge":
+            gap, = tall
+            assert max(abs(x - 159.887) for x, _ in gap) < 0.15
+        else:
+            assert len(tall) == 2
+            assert all(abs(x - 95.907) < 0.15 for gap in tall for x, _ in gap)
+        for gap in gaps:
+            for a, b in zip(gap, gap[1:]):
+                count = math.ceil(math.dist(a, b) / 0.1)
+                for i in range(count + 1):
+                    t = i / count
+                    p = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+                    assert all(seg_dist(p, u, v) > 0.55 * spacing for u, v in edges)
+
+
+def seg_dist(p, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    seg2 = dx * dx + dy * dy
+    t = 0.0 if seg2 < 1e-12 else max(0.0, min(1.0, (
+        (p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / seg2))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
 
 
 def test_keep_original_false_removes_source(tmp_path):
@@ -149,6 +311,38 @@ def test_outline_option_adds_a_loop(tmp_path):
         return m.group(1).count("Z")
     # the donut's outline is two closed loops: outer edge + hole edge
     assert loops(["--outline=true"]) == loops([]) + 2
+
+
+@pytest.mark.parametrize("offset", [-4, 4])
+def test_shape_offset_uses_mm_after_transform(tmp_path, offset):
+    source = """<svg xmlns="http://www.w3.org/2000/svg"
+        width="200mm" height="300mm" viewBox="0 0 100 100">
+        <g transform="translate(20 20) scale(2)">
+          <rect id="rect" width="10" height="8"/>
+        </g>
+    </svg>"""
+    svg, _ = run_extension(
+        tmp_path, ["--fill_mode=hatch", "--outline=true", "--keep_inside=false",
+                   "--shape_offset={}".format(offset)], ids=("rect",),
+        source=source)
+    assert 'id="rect" width="10" height="8"' in svg
+    m = re.search(r'label="penfill hatch rect"[^>]*>\s*<path[^>]*d="([^"]+)"',
+                  svg)
+    assert m and "Z" in m.group(1)
+    xs, ys = zip(*path_points(m.group(1)))
+    inset = -offset / 2  # 2 mm per user unit from the root viewBox
+    assert (min(xs), max(xs), min(ys), max(ys)) == pytest.approx(
+        (20 + inset, 40 - inset, 20 + inset, 36 - inset), abs=0.15)
+
+
+def test_collapsed_shape_offset_keeps_source_and_previous_fill(tmp_path):
+    first, _ = run_extension(tmp_path, ["--fill_mode=hatch"], ids=("box",))
+    svg, stderr = run_extension(
+        tmp_path, ["--fill_mode=concentric", "--shape_offset=-20",
+                   "--keep_original=false"], ids=("box",), source=first)
+    assert "<box>: shape offset leaves no fillable area" in stderr
+    assert 'id="box"' in svg
+    assert fill_labels(svg) == ["penfill hatch box"]
 
 
 def test_inx_matches_arguments():

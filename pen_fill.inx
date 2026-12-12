@@ -17,8 +17,14 @@
             <param name="pen_size" type="float" precision="3" min="0.05" max="20.0" gui-text="Pen width (mm):">0.5</param>
             <param name="spacing_factor" type="float" precision="2" min="0.5" max="20.0" gui-text="Line spacing (× pen width):"
                    gui-description="1.0 = lines just touch for solid coverage. Bigger = lighter tone.">1.0</param>
+            <param name="fill_ring_gaps" type="bool" gui-text="Fill narrow gaps between rings"
+                   gui-description="Concentric rings only. Adds a single stroke where a pen width of paper is left bare between rings, and draws loops whose sides almost touch as one stroke.">false</param>
+            <param name="gap_overhang" type="float" precision="0" min="0" max="50" gui-text="Gap stroke overhang (% of pen):"
+                   gui-description="How far a gap stroke may overlap, as a share of the pen width on each side: past the outline (with Keep ink inside), so channels thinner than the pen get a centre line, or onto the rings' ink down long channels. 0 keeps every gap stroke inside and clear of the rings.">25</param>
             <param name="angle" type="float" precision="1" min="-180.0" max="180.0" gui-text="Line angle (°):"
                    gui-description="Direction of hatch, cross-hatch and wave lines.">45.0</param>
+            <param name="shape_offset" type="float" precision="3" min="-1000.0" max="1000.0" gui-text="Shape offset (mm):"
+                   gui-description="Expand the fill area with a positive value or shrink it with a negative value. Applies before the outline and pen-width clearance.">0.0</param>
             <param name="outline" type="bool" gui-text="Also draw the outline"
                    gui-description="Traces the shape edge once, for a crisp border around hatch, wave, round-spiral and maze fills.">false</param>
             <param name="keep_inside" type="bool" gui-text="Keep ink inside the outline"
