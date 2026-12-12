@@ -409,6 +409,42 @@ class TestGenerateFill:
         for ch in res.chains:
             assert len(ch) >= 2
 
+    @pytest.mark.parametrize("offset", [-3.0, 3.0])
+    def test_shape_offset_moves_outer_edge_and_hole(self, donut, offset):
+        res = core.generate_fill(donut, "hatch", 1.0, 1.0, connect=False,
+                                 outline=True, shape_offset=offset)
+        limits = []
+        for chain in res.chains:
+            radii = [math.hypot(x - 40, y - 25) for x, y in chain]
+            assert min(radii) >= 9 - offset + 0.5 - 0.15
+            assert max(radii) <= 20 + offset - 0.5 + 0.15
+            if chain[0] == chain[-1]:
+                limits.append(sum(radii) / len(radii))
+        assert sorted(limits) == pytest.approx(
+            [9 - offset + 0.5, 20 + offset - 0.5], abs=0.15)
+
+    def test_shape_offset_can_close_hole(self, donut):
+        res = core.generate_fill(donut, "hatch", 1.0, 1.0, connect=False,
+                                 outline=True, shape_offset=12.0)
+        assert sum(c[0] == c[-1] for c in res.chains) == 1
+        assert any(min(x for x, _ in c) < 35 and max(x for x, _ in c) > 45
+                   and min(y for _, y in c) < 25 < max(y for _, y in c)
+                   for c in res.chains if c[0] != c[-1])
+
+    def test_shape_offset_can_split_region(self):
+        res = core.generate_fill(core.Region([dumbbell()]), "hatch", 1.0, 1.0,
+                                 angle=0, edge_gap=0, outline=True,
+                                 shape_offset=-5.0)
+        assert sum(c[0] == c[-1] for c in res.chains) == 2
+        assert all(all(x < 40 for x, _ in c) or all(x > 40 for x, _ in c)
+                   for c in res.chains)
+
+    def test_shape_offset_skips_cancelled_subpaths(self, disk):
+        region = core.Region(disk.rings * 2)
+        res = core.generate_fill(region, "hatch", 1.0, 1.0,
+                                 edge_gap=0, outline=True, shape_offset=3.0)
+        assert not res.chains
+
     def test_hatch_keeps_lateral_clearance(self, disk):
         # "keep inside" must hold even for lines parallel to the edge
         res = core.generate_fill(disk, "hatch", 1.0, 1.0)

@@ -47,6 +47,7 @@ The **Fill** tab has everything you need day to day. The **More** tab holds colo
 
 - **Spiral** draws a whole shape in one stroke — no blobs from pen-down.
 - Tick **Also draw the outline** for a crisp edge around hatch, wave and maze fills.
+- Set **Shape offset (mm)** to expand the fill area (e.g. `0.5`) or shrink it (e.g. `-0.5`). The fill, optional outline and **Keep ink inside the outline** use the offset boundary. The default `0` uses the original boundary.
 - **Brush pens:** spacing `0.8`–`0.9` so strokes overlap and bands disappear.
 - **Tonal art:** give shapes grey fills, tick *Darker shapes get denser lines* (More tab), fill everything at once.
 - **Show plot statistics** (More tab) tells you ink length, pen lifts and plot time before you use paper.
@@ -94,6 +95,7 @@ The **Fill** tab has everything you need day to day. The **More** tab holds colo
 
 - Inkscape **1.1 – 1.4+**, any OS. Works with AxiDraw/NextDraw, iDraw, GRBL — anything that plots SVG.
 - Very big shapes with very fine pens use a coarser grid for rings and spirals (you get a warning).
+- Shape offsets are approximated on a distance grid. An inward offset can split a shape or leave it with no fillable area.
 - Open paths are treated as closed.
 
 ---
@@ -105,7 +107,7 @@ git clone https://github.com/iret33/inkscape-pen-fill
 cd inkscape-pen-fill
 python -m venv venv && . venv/bin/activate
 pip install --no-deps inkex && pip install lxml numpy cssselect tinycss2 packaging pytest
-pytest                      # 84 tests
+pytest
 python images/generate.py   # rebuild the demo pictures
 ```
 

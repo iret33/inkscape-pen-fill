@@ -258,20 +258,17 @@ class Region:
         return True
 
     def on_boundary(self, a, b):
-        """False when the edge piece a-b has filled area on BOTH sides —
-        e.g. where two overlapping subpaths merge under the nonzero rule,
-        or two subpaths share an edge. Such edges draw nothing, so they
-        must not count as the shape's outline."""
+        """True when a-b has filled area on just one side. Internal shared
+        edges and coincident edges that cancel are omitted."""
         dx, dy = b[0] - a[0], b[1] - a[1]
         length = math.hypot(dx, dy)
         if length < EPS:
-            return True
-        off = max(length * 0.05, 1e-6)
+            return False
+        off = max(length * 1e-4, 1e-7)
         mx, my = (a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5
         if abs(dy) < abs(dx) * 0.05:
             # near-horizontal: probe a hair above and below the midpoint
-            return not (self.contains(mx, my - off)
-                        and self.contains(mx, my + off))
+            return self.contains(mx, my - off) != self.contains(mx, my + off)
         # otherwise the scanline through the midpoint crosses the piece
         # right there: one pass gives the winding just left and right
         count_l = count_r = wind_l = wind_r = 0
@@ -283,8 +280,8 @@ class Region:
                     count_r += 1
                     wind_r += d
         if self.fill_rule == "evenodd":
-            return not (count_l % 2 and count_r % 2)
-        return not (wind_l and wind_r)
+            return count_l % 2 != count_r % 2
+        return bool(wind_l) != bool(wind_r)
 
 
 # ----------------------------------------------------------------------
@@ -484,7 +481,8 @@ class DistanceField:
     # -- construction ------------------------------------------------------
 
     @classmethod
-    def build(cls, region, cell, max_cells=None):
+    def build(cls, region, cell, max_cells=None, *, padding=0.0):
+        """Build the grid with optional exterior padding in user units."""
         if max_cells is None:
             max_cells = 4_000_000 if _np is not None else 700_000
         margin_cells = 3
@@ -492,6 +490,8 @@ class DistanceField:
         h = region.ymax - region.ymin
         if w <= 0 or h <= 0:
             raise ValueError("empty region")
+        w += 2 * padding
+        h += 2 * padding
 
         coarsened = False
         need = ((w / cell) + 2 * margin_cells) * ((h / cell) + 2 * margin_cells)
@@ -499,8 +499,8 @@ class DistanceField:
             cell = cell * math.sqrt(need / max_cells) * 1.01
             coarsened = True
 
-        x0 = region.xmin - margin_cells * cell
-        y0 = region.ymin - margin_cells * cell
+        x0 = region.xmin - padding - margin_cells * cell
+        y0 = region.ymin - padding - margin_cells * cell
         nx = int(math.ceil(w / cell)) + 2 * margin_cells + 1
         ny = int(math.ceil(h / cell)) + 2 * margin_cells + 1
 
@@ -540,9 +540,7 @@ class DistanceField:
 
     @staticmethod
     def _boundary_pieces(region, cell):
-        """The outline as short pieces (at most one cell long), leaving out
-        pieces with filled area on both sides — they are not part of the
-        visible outline (overlapping subpaths under nonzero, shared edges)."""
+        """The visible outline as short pieces (at most one cell long)."""
         for ring in region.rings:
             n = len(ring)
             for k in range(n):
@@ -755,8 +753,10 @@ class DistanceField:
         return self.max_point()[2]
 
     def inset(self, depth):
-        """The shape shrunk inward by `depth` — a true lateral inset (the
-        field's iso-contour) — or None when nothing is left."""
+        """The region at signed `depth`, or None if no loops remain.
+
+        Negative depths expand the region and require exterior padding.
+        """
         cells = _cells_crossing(self, [depth])[0]
         loops = [simplify_polyline(loop, self.cell * 0.2, closed=True)
                  for loop in marching_squares(self, depth, cells)]
@@ -1472,24 +1472,42 @@ def _closed(loops):
 
 def generate_fill(region, mode, pen_width, spacing, angle=45.0,
                   cross_angle=90.0, sine_amplitude=1.5, sine_wavelength=6.0,
-                  edge_gap=None, connect=True, outline=False, max_cells=None):
+                  edge_gap=None, connect=True, outline=False, max_cells=None,
+                  *, shape_offset=0.0):
     """Produce fill chains for `region`.
 
     pen_width / spacing / lengths are in user units. `edge_gap` defaults
     to pen_width / 2 so the ink stays inside the outline; pass 0 to run
     the pen right up to (and onto) the boundary. `outline=True` also
     traces the shape's edge (at the same edge_gap) once.
+    `shape_offset` expands (positive) or shrinks (negative) the region
+    before applying pen clearance, the fill and the optional outline.
     """
     if (region.is_empty() or region.xmax <= region.xmin
             or region.ymax <= region.ymin):
         return FillResult([], False, ["selection contains no closed area"])
     if mode not in MODES:
         raise ValueError("unknown fill mode: {!r}".format(mode))
+    if not math.isfinite(shape_offset):
+        raise ValueError("shape offset must be finite")
     if edge_gap is None:
         edge_gap = pen_width * 0.5
-    too_small = FillResult([], False, [
-        "shape is too small for this pen size — nothing fits inside"])
     warnings = []
+    if shape_offset:
+        cell = max(min(pen_width / 3.0, abs(shape_offset)), 1e-3)
+        # Allow for the chamfer metric underestimating exterior distances.
+        padding = max(shape_offset / _CH_A, 0.0)
+        df = DistanceField.build(region, cell, max_cells, padding=padding)
+        if df.coarsened:
+            warnings.append("shape offset grid was coarsened (cell {:.3f} uu); "
+                            "fine detail may soften".format(df.cell))
+        region = df.inset(-shape_offset)
+        if region is None:
+            warnings.append("shape offset leaves no fillable area")
+            return FillResult([], False, warnings)
+
+    too_small = FillResult([], False, warnings + [
+        "shape is too small for this pen size — nothing fits inside"])
     edge = []                 # outline loops, drawn when outline=True
     smooth = mode not in ("hatch", "crosshatch", "hilbert")
 
