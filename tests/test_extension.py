@@ -151,6 +151,38 @@ def test_outline_option_adds_a_loop(tmp_path):
     assert loops(["--outline=true"]) == loops([]) + 2
 
 
+@pytest.mark.parametrize("offset", [-4, 4])
+def test_shape_offset_uses_mm_after_transform(tmp_path, offset):
+    source = """<svg xmlns="http://www.w3.org/2000/svg"
+        width="200mm" height="300mm" viewBox="0 0 100 100">
+        <g transform="translate(20 20) scale(2)">
+          <rect id="rect" width="10" height="8"/>
+        </g>
+    </svg>"""
+    svg, _ = run_extension(
+        tmp_path, ["--fill_mode=hatch", "--outline=true", "--keep_inside=false",
+                   "--shape_offset={}".format(offset)], ids=("rect",),
+        source=source)
+    assert 'id="rect" width="10" height="8"' in svg
+    m = re.search(r'label="penfill hatch rect"[^>]*>\s*<path[^>]*d="([^"]+)"',
+                  svg)
+    assert m and "Z" in m.group(1)
+    xs, ys = zip(*path_points(m.group(1)))
+    inset = -offset / 2  # 2 mm per user unit from the root viewBox
+    assert (min(xs), max(xs), min(ys), max(ys)) == pytest.approx(
+        (20 + inset, 40 - inset, 20 + inset, 36 - inset), abs=0.15)
+
+
+def test_collapsed_shape_offset_keeps_source_and_previous_fill(tmp_path):
+    first, _ = run_extension(tmp_path, ["--fill_mode=hatch"], ids=("box",))
+    svg, stderr = run_extension(
+        tmp_path, ["--fill_mode=concentric", "--shape_offset=-20",
+                   "--keep_original=false"], ids=("box",), source=first)
+    assert "<box>: shape offset leaves no fillable area" in stderr
+    assert 'id="box"' in svg
+    assert fill_labels(svg) == ["penfill hatch box"]
+
+
 def test_inx_matches_arguments():
     import argparse
     import xml.etree.ElementTree as ET
