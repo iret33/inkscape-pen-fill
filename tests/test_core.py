@@ -269,6 +269,36 @@ class TestConcentric:
         res = core.generate_fill(region, "spiral", 0.8, 0.8)
         assert 2 <= len(res.chains) <= 3      # one chain per lobe
 
+    @pytest.mark.parametrize("angle", [0, math.pi / 6])
+    def test_gap_line_covers_narrow_bridge(self, angle):
+        bridge = [(-10.5, 0), (10.5, 0), (10.5, 11), (1.4, 11),
+                  (1.4, 30), (10.5, 30), (10.5, 41), (-10.5, 41),
+                  (-10.5, 30), (-1.4, 30), (-1.4, 11), (-10.5, 11)]
+        region = core.Region([core.rotate_points(bridge, angle)])
+        rings = core.generate_fill(region, "concentric", 1, 1)
+        filled = core.generate_fill(region, "concentric", 1, 1,
+                                    fill_ring_gaps=True)
+        assert [ch for ch in filled.chains if ch[0] == ch[-1]] == rings.chains
+        line, = [ch for ch in filled.chains if ch[0] != ch[-1]]
+        xy = core.rotate_points(line, -angle)
+        assert min(y for _, y in xy) < 12
+        assert max(y for _, y in xy) > 29
+        assert all(abs(x) < 0.2 for x, _ in xy)
+        assert all(region.segment_inside(a, b) for a, b in zip(line, line[1:]))
+
+    @pytest.mark.parametrize("spacing, expected_lines", [(1, 2), (1.8, 0)])
+    def test_ring_gaps_respect_holes_and_spacing(self, spacing, expected_lines):
+        outer = [(-10, 0), (40, 0), (40, 15), (-10, 15)]
+        hole = [(0, 2.8), (30, 2.8), (30, 12.2), (0, 12.2)]
+        region = core.Region([outer, hole])
+        result = core.generate_fill(region, "concentric", 1, spacing,
+                                    fill_ring_gaps=True)
+        lines = [ch for ch in result.chains if ch[0] != ch[-1]]
+        assert len(lines) == expected_lines
+        for line in lines:
+            assert core.polyline_length(line) > 28
+            assert all(region.segment_inside(a, b) for a, b in zip(line, line[1:]))
+
     def test_spiral_on_donut_is_two_strokes(self, donut):
         # rings around the hole follow the hole: one stroke spirals in
         # from the outer edge, one out from the hole (v2.0 gave 9)

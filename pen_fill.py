@@ -97,6 +97,7 @@ class PenFill(inkex.EffectExtension):
         pars.add_argument("--fill_mode", type=str, default="concentric")
         pars.add_argument("--pen_size", type=float, default=0.5)
         pars.add_argument("--spacing_factor", type=float, default=1.0)
+        pars.add_argument("--fill_ring_gaps", type=inkex.Boolean, default=False)
         pars.add_argument("--angle", type=float, default=45.0)
         pars.add_argument("--outline", type=inkex.Boolean, default=False)
         pars.add_argument("--keep_inside", type=inkex.Boolean, default=True)
@@ -268,14 +269,18 @@ class PenFill(inkex.EffectExtension):
             edge_gap=(pen * 0.5 if opt.keep_inside else 0.0),
             connect=opt.connect,
             outline=opt.outline,
+            fill_ring_gaps=opt.fill_ring_gaps,
         )
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))
 
-        chains, _, stats = core.optimize_order(result.chains,
-                                               JOIN_TOLERANCE_MM * mm)
+        # Preserve gap strokes as independent polylines in narrow channels.
+        gap_fill = opt.fill_mode == "concentric" and opt.fill_ring_gaps
+        join_tol = 0.0 if gap_fill else JOIN_TOLERANCE_MM * mm
+        chains, _, stats = core.optimize_order(result.chains, join_tol)
         d = core.chains_to_path_d(chains, smooth=result.smooth,
-                                  fit_tol=max(pen * 0.08, 0.005))
+                                  fit_tol=max(pen * 0.08, 0.005),
+                                  smooth_open=not gap_fill)
         if not d:
             return None
 
