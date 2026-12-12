@@ -87,21 +87,22 @@ def rotate_points(pts, angle_rad):
     return [(x * c - y * s, x * s + y * c) for x, y in pts]
 
 
-def _dist_to_segment_squared(p, a, b):
-    px, py = p
-    ax, ay = a
-    bx, by = b
-    dx, dy = bx - ax, by - ay
-    seg2 = dx * dx + dy * dy
-    t = 0.0 if seg2 < EPS else ((px - ax) * dx + (py - ay) * dy) / seg2
-    t = max(0.0, min(1.0, t))
-    return (px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2
-
-
 def _dist_to_loop(p, loop):
     """Distance from point p to a closed polyline."""
-    return math.sqrt(min((_dist_to_segment_squared(p, loop[i - 1], point)
-                          for i, point in enumerate(loop)), default=INF))
+    best = INF
+    px, py = p
+    n = len(loop)
+    for i in range(n):
+        ax, ay = loop[i]
+        bx, by = loop[(i + 1) % n]
+        dx, dy = bx - ax, by - ay
+        seg2 = dx * dx + dy * dy
+        t = 0.0 if seg2 < EPS else ((px - ax) * dx + (py - ay) * dy) / seg2
+        t = 0.0 if t < 0 else (1.0 if t > 1 else t)
+        d = math.hypot(px - ax - t * dx, py - ay - t * dy)
+        if d < best:
+            best = d
+    return best
 
 
 def simplify_polyline(pts, tol, closed=False):
@@ -1014,293 +1015,107 @@ def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None):
     return levels
 
 
-def _ring_gap_field(df, rings, radius, edge_gap):
-    """Positive in usable space left by the rings, in grid-cell units."""
-    radius /= df.cell
-    reach = radius + 1
-    if _np is None:
-        values = [max(-1, min(1, (value - edge_gap) / df.cell))
-                  for value in df.values]
-    else:
-        values = _np.clip((df.values - edge_gap) / df.cell, -1, 1)
-        grid = values.reshape(df.ny, df.nx)
+def _fill_ring_gaps(df, rings, pen_width, spacing, edge_gap):
+    """Add open strokes down the middle of channels the rings leave unfilled.
+
+    A loop whose sides are under a pen width apart inks like one fat line
+    drawn twice; it gives way to a stroke that runs through it."""
+    kept, thin = [], []
     for ring in rings:
-        for a, b in zip(ring, ring[1:]):
-            ax = (a[0] - df.x0) / df.cell
-            ay = (a[1] - df.y0) / df.cell
-            dx = (b[0] - a[0]) / df.cell
-            dy = (b[1] - a[1]) / df.cell
-            length2 = dx * dx + dy * dy
-            if length2 <= EPS:
-                continue
-            # Bound work on a long diagonal by checking short sections.
-            span = max(abs(dx), abs(dy))
-            vectorized = _np is not None and span >= 8
-            chunk = max(reach, 32) if vectorized else reach
-            count = max(1, math.ceil(span / chunk))
-            for k in range(count):
-                x0, x1 = sorted((ax + dx * k / count, ax + dx * (k + 1) / count))
-                y0, y1 = sorted((ay + dy * k / count, ay + dy * (k + 1) / count))
-                i0 = max(0, math.ceil(x0 - reach))
-                i1 = min(df.nx, math.floor(x1 + reach) + 1)
-                j0 = max(0, math.ceil(y0 - reach))
-                j1 = min(df.ny, math.floor(y1 + reach) + 1)
-                if vectorized:
-                    x = _np.arange(i0, i1)[None, :] - ax
-                    y = _np.arange(j0, j1)[:, None] - ay
-                    t = _np.clip((x * dx + y * dy) / length2, 0, 1)
-                    distance = _np.hypot(x - dx * t, y - dy * t)
-                    band = grid[j0:j1, i0:i1]
-                    _np.minimum(band, _np.maximum(-1, distance - radius), out=band)
-                    continue
-                for j in range(j0, j1):
-                    for i in range(i0, i1):
-                        idx = j * df.nx + i
-                        threshold = values[idx] + radius
-                        if values[idx] > -1 and threshold > 0:
-                            x, y = i - ax, j - ay
-                            t = max(0.0, min(1.0, (x * dx + y * dy) / length2))
-                            distance2 = (x - dx * t) ** 2 + (y - dy * t) ** 2
-                            if distance2 < threshold * threshold:
-                                values[idx] = max(-1, math.sqrt(distance2) - radius)
-    return DistanceField(df.region, df.cell, df.x0, df.y0, df.nx, df.ny,
-                         values, df.coarsened)
-
-
-def _thin_gaps(pixels, nx):
-    """Thin the residual mask in place using the two Zhang–Suen passes."""
-    offsets = (-nx, 1 - nx, 1, 1 + nx, nx, nx - 1, -1, -nx - 1)
-    border = {p for p in pixels if any(p + d not in pixels for d in offsets[::2])}
-    while True:
-        changed = False
-        for pass_no in (0, 1):
-            removed = []
-            for p in border:
-                neighbours = [p + d in pixels for d in offsets]
-                if not 2 <= sum(neighbours) <= 6:
-                    continue
-                north, east, south, west = neighbours[::2]
-                if pass_no == 0:
-                    blocked = east and south and (north or west)
-                else:
-                    blocked = north and west and (east or south)
-                if blocked:
-                    continue
-                transitions = sum(on and not neighbours[i - 1]
-                                  for i, on in enumerate(neighbours))
-                if transitions == 1:
-                    removed.append(p)
-            pixels.difference_update(removed)
-            border.difference_update(removed)
-            border.update(p + d for p in removed for d in offsets
-                          if p + d in pixels)
-            changed |= bool(removed)
-        if not changed:
-            return
-
-
-def _center_gap_path(path, gap):
-    """Center a grid path between the two sides of its local channel."""
-    def distance_to_side(point, direction):
-        prev_depth = gap.sample(*point)
-        if prev_depth <= 0:
-            return None
-        for step in range(1, 5):
-            depth = gap.sample(*_vadd(point, _vmul(direction, step)))
-            if depth <= 0:
-                return step - 1 + prev_depth / (prev_depth - depth)
-            prev_depth = depth
-        return None
-
-    centered = []
-    for i, point in enumerate(path):
-        dx, dy = _vsub(path[min(i + 3, len(path) - 1)], path[max(i - 3, 0)])
-        normal = _vmul(_vunit((-dy, dx)), gap.cell * 0.5)
-        left = distance_to_side(point, _vneg(normal))
-        right = distance_to_side(point, normal)
-        if left is not None and right is not None:
-            shift = (right - left) * 0.5
-            point = _vadd(point, _vmul(normal, shift))
-        centered.append(point)
-    return centered
-
-
-def _gap_inside_outline(df, line, edge_gap):
-    return (all(df.sample(*p) >= edge_gap for p in line)
-            and all(df.segment_deeper(a, b, edge_gap,
-                                      math.ceil(2 * _dist(a, b) / df.cell))
-                    for a, b in zip(line, line[1:])))
+        wide = 2 * abs(signed_area(ring)) >= pen_width * polyline_length(ring)
+        (kept if wide else thin).append(ring)
+    lines = list(_ring_gap_lines(df, kept, pen_width, spacing, edge_gap))
+    points = [p for line in lines for p in line]
+    for loop in thin:
+        inside = Region([loop])
+        if not any(inside.contains(*p) for p in points):
+            kept.append(loop)
+    return kept + [simplify_polyline(line, df.cell * 0.2) for line in lines]
 
 
 def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
-    """Trace single strokes down the uncovered channels between rings."""
-    # Reserve the chosen spacing even when the strokes are thinner, so
-    # intentional space between neighbouring rings stays open.
-    radius = max(pen_width, spacing) * 0.5 + df.cell * 0.1
-    gap = _ring_gap_field(df, rings, radius, edge_gap)
-    if _np is None:
-        pixels = {p for p, value in enumerate(gap.values) if value > 0}
+    """Dense strokes (a point per grid cell) along the ridge of the space
+    farther than the clearance from every ring."""
+    # Between two neighbouring rings nothing is farther than spacing / 2
+    # from both. Space farther than that is a gap the next ring missed.
+    clearance = spacing * 0.6
+    # Distance to the nearest ring, on the same grid as `df`. The inset
+    # outline counts as one more ring the stroke may touch, so isolated
+    # channels have a ridge to follow too.
+    band = DistanceField._build_band(Region([r[:-1] for r in rings]),
+                                     df.x0, df.y0, df.nx, df.ny, df.cell)
+    to_rings = DistanceField._chamfer(band, df.nx, df.ny, df.cell)
+    if _np is not None:
+        values = _np.minimum(to_rings, df.values - edge_gap + clearance)
+        pixels = set(_np.flatnonzero(values > clearance).tolist())
     else:
-        pixels = set(_np.flatnonzero(gap.values > 0).tolist())
-    _thin_gaps(pixels, df.nx)
+        values = [min(r, d - edge_gap + clearance)
+                  for r, d in zip(to_rings, df.values)]
+        pixels = {k for k, v in enumerate(values) if v > clearance}
+    clear = DistanceField(df.region, df.cell, df.x0, df.y0, df.nx, df.ny,
+                          values, df.coarsened)
+    for path in _skeleton_paths(pixels, df.nx):
+        pts = [(df.x0 + (k % df.nx) * df.cell, df.y0 + (k // df.nx) * df.cell)
+               for k in path]
+        line = [_onto_ridge(clear, pts, i) for i in range(len(pts))]
+        if polyline_length(line) >= 2 * pen_width:
+            yield line
 
-    points = {}
-    for p in sorted(pixels):
-        j, i = divmod(p, df.nx)
-        points[p] = (df.x0 + i * df.cell, df.y0 + j * df.cell)
-    graph = {}
-    for p, point in points.items():
-        for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-            q = p + dy * df.nx + dx
-            if q not in points:
-                continue
-            # A diagonal shortcut across a corner would invent a junction.
-            if dx and dy and (p + dx in points or p + dy * df.nx in points
-                              or not df.segment_deeper(point, points[q], edge_gap)):
-                continue
-            graph.setdefault(p, []).append(q)
-            graph.setdefault(q, []).append(p)
 
-    # Follow each branch between its endpoints or junctions. Components
-    # made entirely of degree-two vertices are cycles.
-    min_length = max(2 * pen_width, spacing)
-    visited = set()
-    for start, neighbours in graph.items():
-        if len(neighbours) == 2:
+def _onto_ridge(field, pts, i):
+    """Move pts[i] across its path onto the ridge of a distance field.
+    With unit slope on both sides of the ridge, samples one cell either
+    side differ by twice the offset."""
+    (ax, ay), (bx, by) = pts[max(i - 2, 0)], pts[min(i + 2, len(pts) - 1)]
+    n = _vmul(_vunit((ay - by, bx - ax)), field.cell)
+    p = pts[i]
+    shift = (field.sample(*_vadd(p, n)) - field.sample(*_vsub(p, n))) * 0.5
+    return _vadd(p, _vmul(n, max(-1.0, min(1.0, shift / field.cell))))
+
+
+def _skeleton_paths(pixels, nx):
+    """Thin a set of grid indices to one-pixel lines (Zhang–Suen) and
+    return the lines between their ends and junctions as index paths."""
+    ring = (-nx, 1 - nx, 1, 1 + nx, nx, nx - 1, -1, -1 - nx)  # N NE E ... NW
+    changed = True
+    while changed:
+        changed = False
+        for first in (True, False):
+            drop = []
+            for p in pixels:
+                n = [p + d in pixels for d in ring]
+                north, east, south, west = n[0::2]
+                rises = sum(on and not n[i - 1] for i, on in enumerate(n))
+                if (2 <= sum(n) <= 6 and rises == 1
+                        and not (east and south and (north or west) if first
+                                 else north and west and (east or south))):
+                    drop.append(p)
+            pixels.difference_update(drop)
+            changed |= bool(drop)
+
+    # Link 8-neighbours, but skip a diagonal that cuts a corner of an
+    # orthogonal step: it would turn the step into a fake junction.
+    links = {p: [] for p in pixels}
+    for p in pixels:
+        for i, d in enumerate(ring):
+            cuts_corner = i % 2 and (p + ring[i - 1] in pixels
+                                     or p + ring[(i + 1) % 8] in pixels)
+            if p + d in pixels and not cuts_corner:
+                links[p].append(p + d)
+
+    walked = set()
+    for start, nbrs in links.items():
+        if len(nbrs) == 2:
             continue
-        for end in neighbours:
-            if (start, end) in visited:
+        for p in nbrs:
+            if (start, p) in walked:
                 continue
-            path = [points[start]]
-            prev = start
-            while True:
-                visited.update(((prev, end), (end, prev)))
-                path.append(points[end])
-                if len(graph[end]) != 2:
-                    break
-                a, b = graph[end]
-                prev, end = end, b if a == prev else a
-            if end == start or polyline_length(path) < min_length:
-                continue
-            # Keep the centered path accurate enough for the later clearance
-            # check, particularly where both sides of a channel are close.
-            line = simplify_polyline(_center_gap_path(path, gap), df.cell * 0.1)
-            if _gap_inside_outline(df, line, edge_gap):
-                yield line
-            else:
-                yield simplify_polyline(path, EPS)
-
-
-def _space_gap_lines(lines, rings, pen_width, spacing, fit_tol):
-    """Trim gap strokes against the plotted rings and earlier gap strokes."""
-    lines = sorted(lines, key=polyline_length, reverse=True)
-    if not lines:
-        return
-
-    # A single pass may have a small overlap at solid spacing. In sparse
-    # fills keep the centerline clearance close to one full pen width.
-    clearance = min(spacing * 0.78, pen_width * 0.975)
-    step = clearance / 64
-    flatness = clearance / 512 if fit_tol is not None else 0.0
-    # Distance can drop by at most half a sample step between tested
-    # points. Leave room for that, curve flattening and SVG rounding.
-    radius = clearance + step * 0.5 + flatness + 0.00015
-    radius2 = radius * radius
-    bucket = radius * 4
-    index = {}
-
-    def add_segments(line):
-        for a, b in zip(line, line[1:]):
-            dx, dy = _vsub(b, a)
-            count = max(1, math.ceil(max(abs(dx), abs(dy)) / bucket))
-            for k in range(count):
-                x0, x1 = sorted((a[0] + dx * k / count, a[0] + dx * (k + 1) / count))
-                y0, y1 = sorted((a[1] + dy * k / count, a[1] + dy * (k + 1) / count))
-                for i in range(math.floor((x0 - radius) / bucket),
-                               math.floor((x1 + radius) / bucket) + 1):
-                    for j in range(math.floor((y0 - radius) / bucket),
-                                   math.floor((y1 + radius) / bucket) + 1):
-                        index.setdefault((i, j), set()).add((a, b))
-
-    def has_clearance(x, y):
-        key = math.floor(x / bucket), math.floor(y / bucket)
-        return all(_dist_to_segment_squared((x, y), a, b) >= radius2
-                   for a, b in index.get(key, ()))
-
-    for ring in rings:
-        if fit_tol is not None and ring[0] == ring[-1]:
-            ring = [ring[0]] + [p for curve in fit_beziers(ring, fit_tol, closed=True)
-                                for p in _flatten_cubic(curve, flatness)]
-        add_segments(ring)
-
-    for line in lines:
-        samples = [line[0]]
-        for a, b in zip(line, line[1:]):
-            count = max(1, math.ceil(_dist(a, b) / step))
-            delta = _vsub(b, a)
-            samples.extend(_vadd(a, _vmul(delta, k / count)) for k in range(1, count))
-            samples.append(b)
-        for run in clip_polyline(samples, has_clearance, refine_iters=12):
-            stroke = simplify_polyline(run, EPS)
-            # A short remnant of a trimmed bend reads as a hook at the cap.
-            if (len(stroke) > 2 and _dist(stroke[0], line[0]) > EPS
-                    and _dist(stroke[0], stroke[1]) < pen_width * 0.25):
-                stroke = stroke[1:]
-            if (len(stroke) > 2 and _dist(stroke[-1], line[-1]) > EPS
-                    and _dist(stroke[-1], stroke[-2]) < pen_width * 0.25):
-                stroke = stroke[:-1]
-            if polyline_length(stroke) >= max(2 * pen_width, spacing):
-                add_segments(stroke)
-                yield stroke
-
-
-def _replace_flat_ring_tips(df, rings, pen_width, spacing, edge_gap, fit_tol):
-    """Replace a narrow inner loop when a straight pass covers more area."""
-    kept = list(rings)
-    strokes = []
-    for i in range(len(rings) - 1, 0, -1):
-        ring = rings[i]
-        edges = [_vsub(b, a) for a, b in zip(ring, ring[1:])]
-        angle = 0.5 * math.atan2(sum(2 * dx * dy for dx, dy in edges),
-                                 sum(dx * dx - dy * dy for dx, dy in edges))
-        # Preserve an axis-aligned stroke when the contour is slightly
-        # skewed by sampling the distance field.
-        axis = round(angle / (math.pi * 0.5)) * (math.pi * 0.5)
-        if abs(angle - axis) < math.radians(2):
-            angle = axis
-        rotated = rotate_points(ring, -angle)
-        xs, ys = zip(*rotated)
-        width, height = max(xs) - min(xs), max(ys) - min(ys)
-        if height >= pen_width or width < 1.5 * height:
-            continue
-        x, y = (min(xs) + max(xs)) * 0.5, (min(ys) + max(ys)) * 0.5
-        center, = rotate_points([(x, y)], angle)
-        # A hole boundary has shallower distances on its inside. Only
-        # consider the filled pocket on the inside of a narrow inset ring.
-        if df.sample(*center) <= min(df.sample(*point) for point in ring):
-            continue
-        bounds = None
-        for parent in reversed(rings[:i]):
-            section = Region([rotate_points(parent[:-1], -angle)]).intervals(y)
-            bounds = next(((lo, hi) for lo, hi in section if lo < x < hi), None)
-            if bounds is not None:
-                break
-        # For a loop thinner than the pen, the ink covers its interior and
-        # a border of half a pen width. Compare with the strip a line inks,
-        # omitting the round-cap area common to both estimates.
-        covered = abs(signed_area(ring)) + polyline_length(ring) * pen_width * 0.5
-        if bounds is None or (bounds[1] - bounds[0]) * pen_width <= covered:
-            continue
-        line = rotate_points([(bounds[0], y), (bounds[1], y)], angle)
-        neighbors = [other for j, other in enumerate(kept) if j != i and other is not None]
-        for stroke in _space_gap_lines([line], neighbors + strokes, pen_width, spacing, fit_tol):
-            if (_dist_to_segment_squared(center, stroke[0], stroke[-1]) <= EPS ** 2
-                    and polyline_length(stroke) * pen_width > covered
-                    and _gap_inside_outline(df, stroke, edge_gap)):
-                kept[i] = None
-                strokes.append(stroke)
-                break
-    return [ring for ring in kept if ring is not None], strokes
+            path = [start, p]
+            while len(links[path[-1]]) == 2:
+                a, b = links[path[-1]]
+                path.append(b if a == path[-2] else a)
+            walked.add((path[-1], path[-2]))
+            yield path
 
 
 def link_rings_spiral(levels, region):
@@ -1601,19 +1416,6 @@ def _bezier_eval(P, u):
     )
 
 
-def _flatten_cubic(curve, tolerance):
-    """Yield chord endpoints with a bound on the curve's distance to the chords."""
-    a, b, c, d = curve
-    if max(_dist_to_segment_squared(p, a, d) for p in (b, c)) <= tolerance ** 2:
-        yield d
-        return
-    ab, bc, cd = (_vmul(_vadd(p, q), 0.5) for p, q in zip(curve, curve[1:]))
-    abc, bcd = _vmul(_vadd(ab, bc), 0.5), _vmul(_vadd(bc, cd), 0.5)
-    middle = _vmul(_vadd(abc, bcd), 0.5)
-    yield from _flatten_cubic((a, ab, abc, middle), tolerance)
-    yield from _flatten_cubic((middle, bcd, cd, d), tolerance)
-
-
 def _chord_param(pts, first, last):
     n = last - first + 1
     u = [0.0] * n
@@ -1723,12 +1525,11 @@ def fit_beziers(points, tol, closed=False):
 # Path-data emission
 # ----------------------------------------------------------------------
 
-def chains_to_path_d(chains, smooth=False, fit_tol=0.05, *, smooth_open=True):
+def chains_to_path_d(chains, smooth=False, fit_tol=0.05):
     """Serialize polyline chains to an SVG path `d` string.
 
     smooth=True re-fits each chain with cubic Beziers (Schneider) so the
     output is compact and silky; otherwise plain L polylines are emitted.
-    With smooth_open=False, only closed loops are fitted.
     A chain that ends where it starts is written as a closed loop (Z).
     """
     parts = []
@@ -1737,7 +1538,7 @@ def chains_to_path_d(chains, smooth=False, fit_tol=0.05, *, smooth_open=True):
             continue
         closed = len(ch) > 3 and _dist(ch[0], ch[-1]) <= EPS
         parts.append("M {:.4f},{:.4f}".format(ch[0][0], ch[0][1]))
-        if smooth and len(ch) >= 3 and (closed or smooth_open):
+        if smooth and len(ch) >= 3:
             for _, P1, P2, P3 in fit_beziers(ch, fit_tol, closed=closed):
                 parts.append(
                     "C {:.4f},{:.4f} {:.4f},{:.4f} {:.4f},{:.4f}".format(
@@ -1775,16 +1576,15 @@ def _closed(loops):
 def generate_fill(region, mode, pen_width, spacing, angle=45.0,
                   cross_angle=90.0, sine_amplitude=1.5, sine_wavelength=6.0,
                   edge_gap=None, connect=True, outline=False, max_cells=None,
-                  *, fill_ring_gaps=False, ring_fit_tol=None):
+                  *, fill_ring_gaps=False):
     """Produce fill chains for `region`.
 
     pen_width / spacing / lengths are in user units. `edge_gap` defaults
     to pen_width / 2 so the ink stays inside the outline; pass 0 to run
     the pen right up to (and onto) the boundary. `outline=True` also
     traces the shape's edge (at the same edge_gap) once.
-    `fill_ring_gaps` adds open gap strokes in concentric mode. If rings
-    will be plotted as Béziers, pass their fitting tolerance as `ring_fit_tol`
-    to measure gap-stroke clearance from the fitted curves.
+    `fill_ring_gaps` (concentric only) adds open strokes down the middle
+    of channels too narrow for another ring.
     """
     if (region.is_empty() or region.xmax <= region.xmin
             or region.ymax <= region.ymin):
@@ -1798,7 +1598,6 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
     warnings = []
     edge = []                 # outline loops, drawn when outline=True
     smooth = mode not in ("hatch", "crosshatch", "hilbert")
-    gap_fill = mode == "concentric" and fill_ring_gaps
 
     if mode in _HATCH_MODES:
         # True lateral inset: hatch the region eroded by edge_gap, so ink
@@ -1836,7 +1635,7 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
                 "was coarsened (cell {:.3f} uu); fine detail may soften"
                 .format(df.cell))
         start = edge_gap if edge_gap > 0 else spacing * 0.5
-        if df.max_value() <= (edge_gap if gap_fill else start):
+        if df.max_value() <= start:
             return too_small
         if mode in ("concentric", "spiral"):
             levels = concentric_rings(df, spacing, start,
@@ -1857,15 +1656,10 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
             inset = df.inset(edge_gap) if edge_gap > 0 else region
             edge = inset.rings if inset else []
 
-    if gap_fill:
-        rings, tips = _replace_flat_ring_tips(df, chains, pen_width, spacing,
-                                             edge_gap, ring_fit_tol)
-        chains = rings + tips
     if outline:
         chains = chains + _closed(e for e in edge if len(e) >= 3)
-    if gap_fill:
-        lines = _ring_gap_lines(df, chains, pen_width, spacing, edge_gap)
-        chains = chains + list(_space_gap_lines(lines, chains, pen_width, spacing, ring_fit_tol))
+    if mode == "concentric" and fill_ring_gaps:
+        chains = _fill_ring_gaps(df, chains, pen_width, spacing, edge_gap)
     chains = [c for c in chains if len(c) >= 2
               and polyline_length(c) > pen_width * 0.25]
     if not chains:
