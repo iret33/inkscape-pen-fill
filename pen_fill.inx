@@ -20,7 +20,7 @@
             <param name="fill_ring_gaps" type="bool" gui-text="Fill narrow gaps between rings"
                    gui-description="Concentric rings only. Adds a single stroke where a pen width of paper is left bare between rings, and draws loops whose sides almost touch as one stroke.">false</param>
             <param name="gap_overhang" type="float" precision="0" min="0" max="50" gui-text="Gap stroke overhang (% of pen):"
-                   gui-description="With Keep ink inside and Fill narrow gaps: a gap stroke may run down a channel narrower than the pen, its ink reaching past the outline by up to this share of the pen width on each side. 0 keeps all ink inside.">25</param>
+                   gui-description="How far a gap stroke may overlap, as a share of the pen width on each side: past the outline (with Keep ink inside), so channels thinner than the pen get a centre line, or onto the rings' ink down long channels. 0 keeps every gap stroke inside and clear of the rings.">25</param>
             <param name="angle" type="float" precision="1" min="-180.0" max="180.0" gui-text="Line angle (°):"
                    gui-description="Direction of hatch, cross-hatch and wave lines.">45.0</param>
             <param name="outline" type="bool" gui-text="Also draw the outline"
