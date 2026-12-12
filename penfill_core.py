@@ -89,22 +89,21 @@ def rotate_points(pts, angle_rad):
     return [(x * c - y * s, x * s + y * c) for x, y in pts]
 
 
+def _dist_to_segment_squared(p, a, b):
+    px, py = p
+    ax, ay = a
+    bx, by = b
+    dx, dy = bx - ax, by - ay
+    seg2 = dx * dx + dy * dy
+    t = 0.0 if seg2 < EPS else ((px - ax) * dx + (py - ay) * dy) / seg2
+    t = max(0.0, min(1.0, t))
+    return (px - ax - t * dx) ** 2 + (py - ay - t * dy) ** 2
+
+
 def _dist_to_loop(p, loop):
     """Distance from point p to a closed polyline."""
-    best = INF
-    px, py = p
-    n = len(loop)
-    for i in range(n):
-        ax, ay = loop[i]
-        bx, by = loop[(i + 1) % n]
-        dx, dy = bx - ax, by - ay
-        seg2 = dx * dx + dy * dy
-        t = 0.0 if seg2 < EPS else ((px - ax) * dx + (py - ay) * dy) / seg2
-        t = 0.0 if t < 0 else (1.0 if t > 1 else t)
-        d = math.hypot(px - ax - t * dx, py - ay - t * dy)
-        if d < best:
-            best = d
-    return best
+    return math.sqrt(min((_dist_to_segment_squared(p, loop[i - 1], point)
+                          for i, point in enumerate(loop)), default=INF))
 
 
 def simplify_polyline(pts, tol, closed=False):
@@ -1150,7 +1149,7 @@ def _center_gap_path(path, gap):
         left = distance_to_side(point, _vneg(normal))
         right = distance_to_side(point, normal)
         if left is not None and right is not None:
-            shift = max(-1.0, min(1.0, (right - left) * 0.5))
+            shift = (right - left) * 0.5
             point = _vadd(point, _vmul(normal, shift))
         centered.append(point)
     return centered
@@ -1212,11 +1211,76 @@ def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
                 prev, end = end, b if a == prev else a
             if end == start or polyline_length(path) < min_length:
                 continue
-            line = simplify_polyline(_center_gap_path(path, gap), df.cell * 0.5)
+            # Keep the centered path accurate enough for the later clearance
+            # check, particularly where both sides of a channel are close.
+            line = simplify_polyline(_center_gap_path(path, gap), df.cell * 0.1)
             if within_outline(line):
                 yield line
             else:
                 yield simplify_polyline(path, EPS)
+
+
+def _space_gap_lines(lines, rings, pen_width, spacing, fit_tol):
+    """Trim gap strokes against the plotted rings and earlier gap strokes."""
+    lines = sorted(lines, key=polyline_length, reverse=True)
+    if not lines:
+        return
+
+    # A single pass may have a small overlap at solid spacing. In sparse
+    # fills keep the centerline clearance close to one full pen width.
+    clearance = min(spacing * 0.78, pen_width * 0.975)
+    step = clearance / 64
+    flatness = clearance / 512 if fit_tol is not None else 0.0
+    # Distance can drop by at most half a sample step between tested
+    # points. Leave room for that, curve flattening and SVG rounding.
+    radius = clearance + step * 0.5 + flatness + 0.00015
+    radius2 = radius * radius
+    bucket = radius * 4
+    index = {}
+
+    def add_segments(line):
+        for a, b in zip(line, line[1:]):
+            dx, dy = _vsub(b, a)
+            count = max(1, math.ceil(max(abs(dx), abs(dy)) / bucket))
+            for k in range(count):
+                x0, x1 = sorted((a[0] + dx * k / count, a[0] + dx * (k + 1) / count))
+                y0, y1 = sorted((a[1] + dy * k / count, a[1] + dy * (k + 1) / count))
+                for i in range(math.floor((x0 - radius) / bucket),
+                               math.floor((x1 + radius) / bucket) + 1):
+                    for j in range(math.floor((y0 - radius) / bucket),
+                                   math.floor((y1 + radius) / bucket) + 1):
+                        index.setdefault((i, j), set()).add((a, b))
+
+    def has_clearance(x, y):
+        key = math.floor(x / bucket), math.floor(y / bucket)
+        return all(_dist_to_segment_squared((x, y), a, b) >= radius2
+                   for a, b in index.get(key, ()))
+
+    for ring in rings:
+        if fit_tol is not None:
+            ring = [ring[0]] + [p for curve in fit_beziers(ring, fit_tol, closed=True)
+                                for p in _flatten_cubic(curve, flatness)]
+        add_segments(ring)
+
+    for line in lines:
+        samples = [line[0]]
+        for a, b in zip(line, line[1:]):
+            count = max(1, math.ceil(_dist(a, b) / step))
+            delta = _vsub(b, a)
+            samples.extend(_vadd(a, _vmul(delta, k / count)) for k in range(1, count))
+            samples.append(b)
+        for run in clip_polyline(samples, has_clearance, refine_iters=12):
+            stroke = simplify_polyline(run, EPS)
+            # A short remnant of a trimmed bend reads as a hook at the cap.
+            if (len(stroke) > 2 and _dist(stroke[0], line[0]) > EPS
+                    and _dist(stroke[0], stroke[1]) < pen_width * 0.25):
+                stroke = stroke[1:]
+            if (len(stroke) > 2 and _dist(stroke[-1], line[-1]) > EPS
+                    and _dist(stroke[-1], stroke[-2]) < pen_width * 0.25):
+                stroke = stroke[:-1]
+            if polyline_length(stroke) >= max(2 * pen_width, spacing):
+                add_segments(stroke)
+                yield stroke
 
 
 def link_rings_spiral(levels, region):
@@ -1517,6 +1581,19 @@ def _bezier_eval(P, u):
     )
 
 
+def _flatten_cubic(curve, tolerance):
+    """Yield chord endpoints with a bound on the curve's distance to the chords."""
+    a, b, c, d = curve
+    if max(_dist_to_segment_squared(p, a, d) for p in (b, c)) <= tolerance ** 2:
+        yield d
+        return
+    ab, bc, cd = (_vmul(_vadd(p, q), 0.5) for p, q in zip(curve, curve[1:]))
+    abc, bcd = _vmul(_vadd(ab, bc), 0.5), _vmul(_vadd(bc, cd), 0.5)
+    middle = _vmul(_vadd(abc, bcd), 0.5)
+    yield from _flatten_cubic((a, ab, abc, middle), tolerance)
+    yield from _flatten_cubic((middle, bcd, cd, d), tolerance)
+
+
 def _chord_param(pts, first, last):
     n = last - first + 1
     u = [0.0] * n
@@ -1728,7 +1805,7 @@ def _closed(loops):
 def generate_fill(region, mode, pen_width, spacing, angle=45.0,
                   cross_angle=90.0, sine_amplitude=1.5, sine_wavelength=6.0,
                   edge_gap=None, connect=True, outline=False, max_cells=None,
-                  *, shape_offset=0.0, fill_ring_gaps=False):
+                  *, shape_offset=0.0, fill_ring_gaps=False, ring_fit_tol=None):
     """Produce fill chains for `region`.
 
     pen_width / spacing / lengths are in user units. `edge_gap` defaults
@@ -1737,7 +1814,9 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
     traces the shape's edge (at the same edge_gap) once.
     `shape_offset` expands (positive) or shrinks (negative) the region
     before applying pen clearance, the fill and the optional outline.
-    `fill_ring_gaps` adds open gap strokes in concentric mode.
+    `fill_ring_gaps` adds open gap strokes in concentric mode. If rings
+    will be plotted as Béziers, pass their fitting tolerance as `ring_fit_tol`
+    to measure gap-stroke clearance from the fitted curves.
     """
     if (region.is_empty() or region.xmax <= region.xmin
             or region.ymax <= region.ymin):
@@ -1832,7 +1911,8 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
     if outline:
         chains = chains + _closed(e for e in edge if len(e) >= 3)
     if gap_fill:
-        chains = chains + list(_ring_gap_lines(df, chains, pen_width, spacing, edge_gap))
+        lines = _ring_gap_lines(df, chains, pen_width, spacing, edge_gap)
+        chains = chains + list(_space_gap_lines(lines, chains, pen_width, spacing, ring_fit_tol))
     chains = [c for c in chains if len(c) >= 2
               and polyline_length(c) > pen_width * 0.25]
     if not chains:
