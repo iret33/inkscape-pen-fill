@@ -2,6 +2,7 @@
 document) and check the emitted document. Requires the `inkex` package
 (pip install inkex — no Inkscape installation needed)."""
 
+import math
 import os
 import re
 import subprocess
@@ -97,6 +98,51 @@ def test_concentric_gap_checkbox_adds_open_svg_subpaths(tmp_path):
     assert len(closed) == len(rings)
     assert len(lines) == 2
     assert all("L" in path and "C" not in path for path in lines)
+
+
+def test_concentric_gap_strokes_clear_the_emitted_rings(tmp_path):
+    from inkex import Path
+    from inkex.bezier import cspsubdiv
+
+    from penfill_core import _dist_to_segment_squared
+
+    source = FIXTURE.replace(
+        '<g id="extras">',
+        '<path id="arms" d="M 91.879139,20.581232 V 49.53192 H 65.469232 '
+        'V 94.681097 H 91.879139 V 123.63128 H 99.934314 V 94.681097 '
+        'H 123.3706 V 49.53192 H 99.934314 V 20.581232 Z"/>'
+        '<path id="bridge" d="M 133.94428,20.607011 V 48.132463 H 156.2933 '
+        'V 94.643319 H 133.94428 V 122.16877 H 185.82897 V 94.643319 '
+        'H 163.48046 V 48.132463 H 185.82897 V 20.607011 Z"/>'
+        '<g id="extras">')
+    svg, _ = run_extension(
+        tmp_path, ["--fill_mode=concentric", "--pen_size=2.3", "--spacing_factor=1.3",
+                   "--outline=true", "--fill_ring_gaps=true"],
+        ids=("arms", "bridge"), source=source)
+
+    for shape, expected_count in (("arms", 2), ("bridge", 1)):
+        path_data = re.search(rf'label="penfill concentric {shape}"[^>]*>'
+                              r'\s*<path[^>]*d="([^"]+)"', svg)[1]
+        edges, gaps = [], []
+        for path in Path(path_data).break_apart():
+            points = path.to_superpath()
+            cspsubdiv(points, 0.001)
+            points = [tuple(node[1]) for node in points[0]]
+            if path[-1].letter.upper() == "Z":
+                edges.extend(zip(points, points[1:]))
+            else:
+                gaps.append(points)
+        assert len(gaps) == expected_count
+        for gap in gaps:
+            assert abs(gap[-1][1] - gap[0][1]) > (44 if shape == "bridge" else 22)
+            if shape == "bridge":
+                assert max(abs(x - 159.887) for x, _ in gap) < 0.1
+            for a, b in zip(gap, gap[1:]):
+                count = math.ceil(math.dist(a, b) / 0.1)
+                for i in range(count + 1):
+                    t = i / count
+                    p = (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+                    assert min(_dist_to_segment_squared(p, u, v) for u, v in edges) >= 2.24 ** 2
 
 
 def test_keep_original_false_removes_source(tmp_path):

@@ -257,6 +257,7 @@ class PenFill(inkex.EffectExtension):
             spacing /= tone
 
         mm = self.svg.unittouu("1mm")
+        fit_tol = max(pen * 0.08, 0.005)
         result = core.generate_fill(
             region,
             opt.fill_mode,
@@ -270,6 +271,7 @@ class PenFill(inkex.EffectExtension):
             connect=opt.connect,
             outline=opt.outline,
             fill_ring_gaps=opt.fill_ring_gaps,
+            ring_fit_tol=fit_tol,
         )
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))
@@ -279,7 +281,7 @@ class PenFill(inkex.EffectExtension):
         join_tol = 0.0 if gap_fill else JOIN_TOLERANCE_MM * mm
         chains, _, stats = core.optimize_order(result.chains, join_tol)
         d = core.chains_to_path_d(chains, smooth=result.smooth,
-                                  fit_tol=max(pen * 0.08, 0.005),
+                                  fit_tol=fit_tol,
                                   smooth_open=not gap_fill)
         if not d:
             return None
