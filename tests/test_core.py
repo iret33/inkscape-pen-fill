@@ -338,6 +338,26 @@ class TestConcentric:
             assert core.polyline_length(line) > 17
             assert all(abs(y - width / 2) < 0.1 for _, y in line)
 
+    @pytest.mark.parametrize("angle", [0, math.pi / 4])
+    def test_long_channel_stroke_may_overlap_rings_by_the_overhang(self, angle):
+        # Rings each side of the bridge leave 0.8 pen bare: a stroke fits
+        # only by overlapping their ink by 0.1 pen a side.
+        bridge = [(-10.5, 0), (10.5, 0), (10.5, 11), (1.4, 11),
+                  (1.4, 30), (10.5, 30), (10.5, 41), (-10.5, 41),
+                  (-10.5, 30), (-1.4, 30), (-1.4, 11), (-10.5, 11)]
+        region = core.Region([core.rotate_points(bridge, angle)])
+
+        def bridge_lines(overhang):
+            res = core.generate_fill(region, "concentric", 1, 1,
+                                     fill_ring_gaps=True, gap_overhang=overhang)
+            lines = [core.rotate_points(c, -angle) for c in res.chains
+                     if c[0] != c[-1]]
+            return [ln for ln in lines if min(y for _, y in ln) < 12
+                    and max(y for _, y in ln) > 29]
+        assert not bridge_lines(0.0)
+        line, = bridge_lines(0.25)
+        assert all(abs(x) < 0.2 for x, _ in line)
+
     def test_gap_overhang_draws_channels_thinner_than_the_pen(self):
         region = core.Region([[(0, 0), (20, 0), (20, 0.6), (0, 0.6)]])
         assert not core.generate_fill(region, "concentric", 1, 1,

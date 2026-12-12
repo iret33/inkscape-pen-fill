@@ -1051,7 +1051,7 @@ def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None,
     return levels
 
 
-def _fill_ring_gaps(df, rings, pen_width, spacing, edge_gap):
+def _fill_ring_gaps(df, rings, pen_width, spacing, edge_gap, overlap):
     """Add open strokes down the middle of channels the rings leave unfilled.
 
     A loop whose sides are under half a pen width apart inks like one line
@@ -1060,7 +1060,8 @@ def _fill_ring_gaps(df, rings, pen_width, spacing, edge_gap):
     for ring in rings:
         wide = 4 * abs(signed_area(ring)) >= pen_width * polyline_length(ring)
         (kept if wide else thin).append(ring)
-    lines = list(_ring_gap_lines(df, kept, pen_width, spacing, edge_gap))
+    lines = list(_ring_gap_lines(df, kept, pen_width, spacing, edge_gap,
+                                 overlap))
     points = [p for line in lines for p in line]
     for loop in thin:
         inside = Region([loop])
@@ -1074,9 +1075,12 @@ def _fill_ring_gaps(df, rings, pen_width, spacing, edge_gap):
     return kept + [simplify_polyline(line, df.cell * 0.2) for line in lines]
 
 
-def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
+def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap, overlap):
     """Dense strokes (a point per grid cell) along the ridge of the space
-    farther than the clearance from every ring."""
+    farther than the clearance from every ring.
+
+    A stroke goes where a whole pen width is bare between rings, or down a
+    long channel where it overlaps the rings' ink by at most `overlap`."""
     # Between two neighbouring rings nothing is farther than spacing / 2
     # from both. Space farther than that is a gap the next ring missed.
     clearance = spacing * 0.6
@@ -1104,9 +1108,13 @@ def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
                for k in path]
         across = [_across(pts, i, df.cell) for i in range(len(pts))]
         line = [_onto_ridge(clear, p, n) for p, n in zip(pts, across)]
-        if (polyline_length(line) >= 2 * pen_width
-                # Somewhere along it a whole pen width is bare between rings.
-                and max(map(near.ridge_height, line, across)) >= pen_width):
+        if path[0] == path[-1]:
+            line[-1] = line[0]
+        length = polyline_length(line)
+        room = max(map(near.ridge_height, line, across))
+        if length >= pen_width and (
+                room >= pen_width
+                or length >= 5 * pen_width and room >= pen_width - overlap):
             yield line
 
 
@@ -1125,8 +1133,9 @@ def _onto_ridge(field, p, n):
 
 
 def _skeleton_paths(pixels, nx):
-    """Thin a set of grid indices to one-pixel lines (Zhang–Suen) and
-    return the lines between their ends and junctions as index paths."""
+    """Thin a set of grid indices to one-pixel lines (Zhang–Suen, with Lü
+    and Wang's fix that keeps two-pixel diagonal bands) and return the lines
+    between their ends and junctions, and any closed loops, as index paths."""
     ring = (-nx, 1 - nx, 1, 1 + nx, nx, nx - 1, -1, -1 - nx)  # N NE E ... NW
     changed = True
     while changed:
@@ -1137,7 +1146,7 @@ def _skeleton_paths(pixels, nx):
                 n = [p + d in pixels for d in ring]
                 north, east, south, west = n[0::2]
                 rises = sum(on and not n[i - 1] for i, on in enumerate(n))
-                if (2 <= sum(n) <= 6 and rises == 1
+                if (3 <= sum(n) <= 6 and rises == 1
                         and not (east and south and (north or west) if first
                                  else north and west and (east or south))):
                     drop.append(p)
@@ -1154,7 +1163,7 @@ def _skeleton_paths(pixels, nx):
             if p + d in pixels and not cuts_corner:
                 links[p].append(p + d)
 
-    walked = set()
+    walked, seen = set(), set()
     for start, nbrs in links.items():
         if len(nbrs) == 2:
             continue
@@ -1166,6 +1175,21 @@ def _skeleton_paths(pixels, nx):
                 a, b = links[path[-1]]
                 path.append(b if a == path[-2] else a)
             walked.add((path[-1], path[-2]))
+            seen.update(path)
+            # Thinning leaves a free end one pixel long, often off-centre.
+            if len(path) > 3 and len(links[path[0]]) == 1:
+                path = path[1:]
+            if len(path) > 3 and len(links[path[-1]]) == 1:
+                path = path[:-1]
+            yield path
+    # Whatever is left forms closed loops, such as a gap all round a hole.
+    for start, nbrs in links.items():
+        if len(nbrs) == 2 and start not in seen:
+            path = [start, nbrs[0]]
+            while path[-1] != start:
+                a, b = links[path[-1]]
+                path.append(b if a == path[-2] else a)
+            seen.update(path)
             yield path
 
 
@@ -1784,7 +1808,8 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
     if outline:
         chains = chains + _closed(e for e in edge if len(e) >= 3)
     if gap_fill:
-        chains = _fill_ring_gaps(df, chains, pen_width, spacing, stroke_gap)
+        chains = _fill_ring_gaps(df, chains, pen_width, spacing, stroke_gap,
+                                 gap_overhang)
     chains = [c for c in chains if len(c) >= 2
               and polyline_length(c) > pen_width * 0.25]
     if not chains:

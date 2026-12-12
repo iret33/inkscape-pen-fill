@@ -46,7 +46,7 @@ The **Fill** tab has everything you need day to day. The **More** tab holds colo
 ### Tips
 
 - **Spiral** draws a whole shape in one stroke — no blobs from pen-down.
-- In **Concentric rings**, enable **Fill narrow gaps between rings** to add a single stroke down channels too narrow for another ring, and to draw loops whose sides almost touch as one stroke instead of a doubled line. With **Keep ink inside** on, **Gap stroke overhang** lets that stroke also run down channels thinner than the pen, its ink reaching past the outline by up to the set share of the pen width.
+- In **Concentric rings**, enable **Fill narrow gaps between rings** to add a single stroke down channels too narrow for another ring, and to draw loops whose sides almost touch as one stroke instead of a doubled line. **Gap stroke overhang** lets that stroke overlap by up to the set share of the pen width on each side: past the outline (with **Keep ink inside** on), so channels thinner than the pen get a centre line, or onto the rings' ink down long channels a little too narrow for a clean stroke.
 - Tick **Also draw the outline** for a crisp edge around hatch, wave and maze fills.
 - Set **Shape offset (mm)** to expand the fill area (e.g. `0.5`) or shrink it (e.g. `-0.5`). The fill, optional outline and **Keep ink inside the outline** use the offset boundary. The default `0` uses the original boundary.
 - **Brush pens:** spacing `0.8`–`0.9` so strokes overlap and bands disappear.
