@@ -276,8 +276,10 @@ class PenFill(inkex.EffectExtension):
         # start points are close enough for the optimizer to join them.
         join_tol = 0.0 if opt.fill_mode == "concentric" else JOIN_TOLERANCE_MM * mm
         chains, _, stats = core.optimize_order(result.chains, join_tol)
-        d = core.chains_to_path_d(chains, smooth=result.smooth,
-                                  fit_tol=max(pen * 0.08, 0.005))
+        fit_tol = max(pen * 0.08, 0.005)
+        if opt.fill_mode == "concentric":
+            fit_tol = min(fit_tol, spacing * 0.08)
+        d = core.chains_to_path_d(chains, smooth=result.smooth, fit_tol=fit_tol)
         if not d:
             return None
 
