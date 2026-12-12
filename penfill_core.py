@@ -1125,6 +1125,13 @@ def _center_gap_path(path, gap):
     return centered
 
 
+def _gap_inside_outline(df, line, edge_gap):
+    return (all(df.sample(*p) >= edge_gap for p in line)
+            and all(df.segment_deeper(a, b, edge_gap,
+                                      math.ceil(2 * _dist(a, b) / df.cell))
+                    for a, b in zip(line, line[1:])))
+
+
 def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
     """Trace single strokes down the uncovered channels between rings."""
     # Reserve the chosen spacing even when the strokes are thinner, so
@@ -1154,12 +1161,6 @@ def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
             graph.setdefault(p, []).append(q)
             graph.setdefault(q, []).append(p)
 
-    def within_outline(line):
-        return (all(df.sample(*p) >= edge_gap for p in line)
-                and all(df.segment_deeper(a, b, edge_gap,
-                                          math.ceil(2 * _dist(a, b) / df.cell))
-                        for a, b in zip(line, line[1:])))
-
     # Follow each branch between its endpoints or junctions. Components
     # made entirely of degree-two vertices are cycles.
     min_length = max(2 * pen_width, spacing)
@@ -1184,7 +1185,7 @@ def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
             # Keep the centered path accurate enough for the later clearance
             # check, particularly where both sides of a channel are close.
             line = simplify_polyline(_center_gap_path(path, gap), df.cell * 0.1)
-            if within_outline(line):
+            if _gap_inside_outline(df, line, edge_gap):
                 yield line
             else:
                 yield simplify_polyline(path, EPS)
@@ -1227,7 +1228,7 @@ def _space_gap_lines(lines, rings, pen_width, spacing, fit_tol):
                    for a, b in index.get(key, ()))
 
     for ring in rings:
-        if fit_tol is not None:
+        if fit_tol is not None and ring[0] == ring[-1]:
             ring = [ring[0]] + [p for curve in fit_beziers(ring, fit_tol, closed=True)
                                 for p in _flatten_cubic(curve, flatness)]
         add_segments(ring)
@@ -1251,6 +1252,55 @@ def _space_gap_lines(lines, rings, pen_width, spacing, fit_tol):
             if polyline_length(stroke) >= max(2 * pen_width, spacing):
                 add_segments(stroke)
                 yield stroke
+
+
+def _replace_flat_ring_tips(df, rings, pen_width, spacing, edge_gap, fit_tol):
+    """Replace a narrow inner loop when a straight pass covers more area."""
+    kept = list(rings)
+    strokes = []
+    for i in range(len(rings) - 1, 0, -1):
+        ring = rings[i]
+        edges = [_vsub(b, a) for a, b in zip(ring, ring[1:])]
+        angle = 0.5 * math.atan2(sum(2 * dx * dy for dx, dy in edges),
+                                 sum(dx * dx - dy * dy for dx, dy in edges))
+        # Preserve an axis-aligned stroke when the contour is slightly
+        # skewed by sampling the distance field.
+        axis = round(angle / (math.pi * 0.5)) * (math.pi * 0.5)
+        if abs(angle - axis) < math.radians(2):
+            angle = axis
+        rotated = rotate_points(ring, -angle)
+        xs, ys = zip(*rotated)
+        width, height = max(xs) - min(xs), max(ys) - min(ys)
+        if height >= pen_width or width < 1.5 * height:
+            continue
+        x, y = (min(xs) + max(xs)) * 0.5, (min(ys) + max(ys)) * 0.5
+        center, = rotate_points([(x, y)], angle)
+        # A hole boundary has shallower distances on its inside. Only
+        # consider the filled pocket on the inside of a narrow inset ring.
+        if df.sample(*center) <= min(df.sample(*point) for point in ring):
+            continue
+        bounds = None
+        for parent in reversed(rings[:i]):
+            section = Region([rotate_points(parent[:-1], -angle)]).intervals(y)
+            bounds = next(((lo, hi) for lo, hi in section if lo < x < hi), None)
+            if bounds is not None:
+                break
+        # For a loop thinner than the pen, the ink covers its interior and
+        # a border of half a pen width. Compare with the strip a line inks,
+        # omitting the round-cap area common to both estimates.
+        covered = abs(signed_area(ring)) + polyline_length(ring) * pen_width * 0.5
+        if bounds is None or (bounds[1] - bounds[0]) * pen_width <= covered:
+            continue
+        line = rotate_points([(bounds[0], y), (bounds[1], y)], angle)
+        neighbors = [other for j, other in enumerate(kept) if j != i and other is not None]
+        for stroke in _space_gap_lines([line], neighbors + strokes, pen_width, spacing, fit_tol):
+            if (_dist_to_segment_squared(center, stroke[0], stroke[-1]) <= EPS ** 2
+                    and polyline_length(stroke) * pen_width > covered
+                    and _gap_inside_outline(df, stroke, edge_gap)):
+                kept[i] = None
+                strokes.append(stroke)
+                break
+    return [ring for ring in kept if ring is not None], strokes
 
 
 def link_rings_spiral(levels, region):
@@ -1807,6 +1857,10 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
             inset = df.inset(edge_gap) if edge_gap > 0 else region
             edge = inset.rings if inset else []
 
+    if gap_fill:
+        rings, tips = _replace_flat_ring_tips(df, chains, pen_width, spacing,
+                                             edge_gap, ring_fit_tol)
+        chains = rings + tips
     if outline:
         chains = chains + _closed(e for e in edge if len(e) >= 3)
     if gap_fill:

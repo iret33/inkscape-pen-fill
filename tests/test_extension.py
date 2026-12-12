@@ -120,7 +120,7 @@ def test_concentric_gap_strokes_clear_the_emitted_rings(tmp_path):
                    "--outline=true", "--fill_ring_gaps=true"],
         ids=("arms", "bridge"), source=source)
 
-    for shape, expected_count in (("arms", 2), ("bridge", 1)):
+    for shape, expected_count in (("arms", 3), ("bridge", 1)):
         path_data = re.search(rf'label="penfill concentric {shape}"[^>]*>'
                               r'\s*<path[^>]*d="([^"]+)"', svg)[1]
         edges, gaps = [], []
@@ -133,10 +133,20 @@ def test_concentric_gap_strokes_clear_the_emitted_rings(tmp_path):
             else:
                 gaps.append(points)
         assert len(gaps) == expected_count
+        horizontal = [gap for gap in gaps if abs(gap[-1][0] - gap[0][0]) > 10]
+        assert len(horizontal) == (1 if shape == "arms" else 0)
         for gap in gaps:
-            assert abs(gap[-1][1] - gap[0][1]) > (44 if shape == "bridge" else 22)
+            span_x = abs(gap[-1][0] - gap[0][0])
+            span_y = abs(gap[-1][1] - gap[0][1])
             if shape == "bridge":
+                assert span_y > 44
                 assert max(abs(x - 159.887) for x, _ in gap) < 0.1
+            elif span_x > span_y:
+                assert len(gap) == 2
+                assert span_x > 14 and span_y < 0.01
+                assert abs(gap[0][1] - 72.1) < 0.2
+            else:
+                assert span_y > 22
             for a, b in zip(gap, gap[1:]):
                 count = math.ceil(math.dist(a, b) / 0.1)
                 for i in range(count + 1):
