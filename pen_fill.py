@@ -115,6 +115,7 @@ class PenFill(inkex.EffectExtension):
         pars.add_argument("--pen_size", type=float, default=0.5)
         pars.add_argument("--spacing_factor", type=float, default=1.0)
         pars.add_argument("--fill_ring_gaps", type=inkex.Boolean, default=False)
+        pars.add_argument("--gap_overhang", type=float, default=25.0)
         pars.add_argument("--angle", type=float, default=45.0)
         pars.add_argument("--shape_offset", type=float, default=0.0)
         pars.add_argument("--outline", type=inkex.Boolean, default=False)
@@ -295,6 +296,7 @@ class PenFill(inkex.EffectExtension):
             outline=opt.outline,
             shape_offset=shape_offset,
             fill_ring_gaps=opt.fill_ring_gaps,
+            gap_overhang=pen * opt.gap_overhang / 100.0,
         )
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))

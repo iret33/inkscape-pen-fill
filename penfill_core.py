@@ -723,6 +723,12 @@ class DistanceField:
     def value(self, i, j):
         return self.values[j * self.nx + i]
 
+    def ridge_height(self, p, n):
+        """Value at the top of a ridge through p, across it along n (one
+        cell long): unit-slope samples either side average a cell lower."""
+        return (self.sample(*_vadd(p, n)) + self.sample(*_vsub(p, n))) * 0.5 \
+            + self.cell
+
     def sample(self, x, y):
         """Bilinear interpolation; far outside the grid returns -INF-ish."""
         fx = (x - self.x0) / self.cell
@@ -1048,17 +1054,22 @@ def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None,
 def _fill_ring_gaps(df, rings, pen_width, spacing, edge_gap):
     """Add open strokes down the middle of channels the rings leave unfilled.
 
-    A loop whose sides are under a pen width apart inks like one fat line
+    A loop whose sides are under half a pen width apart inks like one line
     drawn twice; it gives way to a stroke that runs through it."""
     kept, thin = [], []
     for ring in rings:
-        wide = 2 * abs(signed_area(ring)) >= pen_width * polyline_length(ring)
+        wide = 4 * abs(signed_area(ring)) >= pen_width * polyline_length(ring)
         (kept if wide else thin).append(ring)
     lines = list(_ring_gap_lines(df, kept, pen_width, spacing, edge_gap))
     points = [p for line in lines for p in line]
     for loop in thin:
         inside = Region([loop])
-        if not any(inside.contains(*p) for p in points):
+        x0, x1 = inside.xmin - pen_width, inside.xmax + pen_width
+        y0, y1 = inside.ymin - pen_width, inside.ymax + pen_width
+        # A stroke down a doubled line may run just outside it.
+        if not any(inside.contains(x, y)
+                   or _dist_to_loop((x, y), loop) < pen_width * 0.25
+                   for x, y in points if x0 < x < x1 and y0 < y < y1):
             kept.append(loop)
     return kept + [simplify_polyline(line, df.cell * 0.2) for line in lines]
 
@@ -1075,30 +1086,40 @@ def _ring_gap_lines(df, rings, pen_width, spacing, edge_gap):
     band = DistanceField._build_band(Region([r[:-1] for r in rings]),
                                      df.x0, df.y0, df.nx, df.ny, df.cell)
     to_rings = DistanceField._chamfer(band, df.nx, df.ny, df.cell)
+    # `room` is finite even with no rings, and only rings can narrow it.
     if _np is not None:
         values = _np.minimum(to_rings, df.values - edge_gap + clearance)
+        room = _np.minimum(to_rings, df.values + pen_width)
         pixels = set(_np.flatnonzero(values > clearance).tolist())
     else:
         values = [min(r, d - edge_gap + clearance)
                   for r, d in zip(to_rings, df.values)]
+        room = [min(r, d + pen_width) for r, d in zip(to_rings, df.values)]
         pixels = {k for k, v in enumerate(values) if v > clearance}
-    clear = DistanceField(df.region, df.cell, df.x0, df.y0, df.nx, df.ny,
-                          values, df.coarsened)
+    clear, near = (DistanceField(df.region, df.cell, df.x0, df.y0, df.nx,
+                                 df.ny, v, df.coarsened)
+                   for v in (values, room))
     for path in _skeleton_paths(pixels, df.nx):
         pts = [(df.x0 + (k % df.nx) * df.cell, df.y0 + (k // df.nx) * df.cell)
                for k in path]
-        line = [_onto_ridge(clear, pts, i) for i in range(len(pts))]
-        if polyline_length(line) >= 2 * pen_width:
+        across = [_across(pts, i, df.cell) for i in range(len(pts))]
+        line = [_onto_ridge(clear, p, n) for p, n in zip(pts, across)]
+        if (polyline_length(line) >= 2 * pen_width
+                # Somewhere along it a whole pen width is bare between rings.
+                and max(map(near.ridge_height, line, across)) >= pen_width):
             yield line
 
 
-def _onto_ridge(field, pts, i):
-    """Move pts[i] across its path onto the ridge of a distance field.
+def _across(pts, i, length):
+    """A vector of the given length across a path at pts[i]."""
+    (ax, ay), (bx, by) = pts[max(i - 2, 0)], pts[min(i + 2, len(pts) - 1)]
+    return _vmul(_vunit((ay - by, bx - ax)), length)
+
+
+def _onto_ridge(field, p, n):
+    """Move p along n (one cell long) onto the ridge of a distance field.
     With unit slope on both sides of the ridge, samples one cell either
     side differ by twice the offset."""
-    (ax, ay), (bx, by) = pts[max(i - 2, 0)], pts[min(i + 2, len(pts) - 1)]
-    n = _vmul(_vunit((ay - by, bx - ax)), field.cell)
-    p = pts[i]
     shift = (field.sample(*_vadd(p, n)) - field.sample(*_vsub(p, n))) * 0.5
     return _vadd(p, _vmul(n, max(-1.0, min(1.0, shift / field.cell))))
 
@@ -1656,7 +1677,7 @@ def _closed(loops):
 def generate_fill(region, mode, pen_width, spacing, angle=45.0,
                   cross_angle=90.0, sine_amplitude=1.5, sine_wavelength=6.0,
                   edge_gap=None, connect=True, outline=False, max_cells=None,
-                  *, shape_offset=0.0, fill_ring_gaps=False):
+                  *, shape_offset=0.0, fill_ring_gaps=False, gap_overhang=0.0):
     """Produce fill chains for `region`.
 
     pen_width / spacing / lengths are in user units. `edge_gap` defaults
@@ -1668,6 +1689,7 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
     `fill_ring_gaps` (concentric only) adds open strokes down the middle
     of channels too narrow for another ring.
     """
+    gap_fill = mode == "concentric" and fill_ring_gaps
     if (region.is_empty() or region.xmax <= region.xmin
             or region.ymax <= region.ymin):
         return FillResult([], False, ["selection contains no closed area"])
@@ -1732,7 +1754,9 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
                 "was coarsened (cell {:.3f} uu); fine detail may soften"
                 .format(df.cell))
         start = edge_gap if edge_gap > 0 else spacing * 0.5
-        if df.max_value() <= start:
+        # Gap strokes may run closer to the edge than the rings do.
+        stroke_gap = max(edge_gap - gap_overhang, 0.0)
+        if df.max_value() <= (stroke_gap if gap_fill else start):
             return too_small
         if mode in ("concentric", "spiral"):
             # Keep the smoothing local to each inset and at pen scale when
@@ -1759,8 +1783,8 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
 
     if outline:
         chains = chains + _closed(e for e in edge if len(e) >= 3)
-    if mode == "concentric" and fill_ring_gaps:
-        chains = _fill_ring_gaps(df, chains, pen_width, spacing, edge_gap)
+    if gap_fill:
+        chains = _fill_ring_gaps(df, chains, pen_width, spacing, stroke_gap)
     chains = [c for c in chains if len(c) >= 2
               and polyline_length(c) > pen_width * 0.25]
     if not chains:
