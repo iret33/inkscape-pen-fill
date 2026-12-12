@@ -74,11 +74,13 @@ def signed_area(poly):
     n = len(poly)
     if n < 3:
         return 0.0
+    # Use local coordinates so small loops far from the origin keep their area.
+    ox, oy = poly[0]
     s = 0.0
     for i in range(n):
         x1, y1 = poly[i]
         x2, y2 = poly[(i + 1) % n]
-        s += x1 * y2 - x2 * y1
+        s += (x1 - ox) * (y2 - oy) - (x2 - ox) * (y1 - oy)
     return s * 0.5
 
 
@@ -957,33 +959,67 @@ def _ring_perimeter(loop):
     return polyline_length(loop) + _dist(loop[-1], loop[0])
 
 
-def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None):
+def _smooth_ring(loop, perimeter, radius):
+    """Round a closed contour with a short, periodic arc-length filter."""
+    count = max(8, math.ceil(2.0 * perimeter / radius))
+    step = perimeter / count
+    samples = []
+    start = 0.0
+    for a, b in zip(loop, loop[1:] + loop[:1]):
+        length = _dist(a, b)
+        end = start + length
+        while len(samples) < count and len(samples) * step < end:
+            t = (len(samples) * step - start) / length
+            samples.append((a[0] + (b[0] - a[0]) * t,
+                            a[1] + (b[1] - a[1]) * t))
+        start = end
+
+    # Two passes of the same three-point average give binomial weights.
+    # Sampling at equal distances keeps the filter uniform across grid cells.
+    for _ in range(2):
+        samples = [((a[0] + 2.0 * b[0] + c[0]) * 0.25,
+                    (a[1] + 2.0 * b[1] + c[1]) * 0.25)
+                   for a, b, c in zip(samples[-1:] + samples[:-1], samples,
+                                      samples[1:] + samples[:1])]
+    return samples
+
+
+def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None,
+                     *, smooth_radius=0.0):
     """All iso-rings at levels start, start+spacing, ... grouped per level.
     Returns list of levels, each a list of loops.
 
-    Near the medial axis the iso-band gets thinner than a grid cell and
-    marching squares shatters into confetti; we detect that (raw loop
-    count exploding) and stop, then bisect the leftover gap with one
-    final level so the unfilled sliver stays under a pen width."""
+    A positive smooth_radius rounds inner contours before simplification.
+    Near a ridge, a contour can fragment into sub-cell loops while other
+    parts of the shape still have room for many rings. Cull the small loops
+    individually and keep extracting the deeper contours."""
     dmax = df.max_value()
     if simplify_tol is None:
         # keep enough vertices that the later Bezier fit is well-sampled
         simplify_tol = df.cell * 0.2
+    min_area = df.cell ** 2
 
     def extract(level, cells):
-        raw = marching_squares(df, level, cells)
         loops = []
-        for loop in raw:
-            if _ring_perimeter(loop) < min_perimeter:
+        for loop in marching_squares(df, level, cells):
+            perimeter = _ring_perimeter(loop)
+            if perimeter < min_perimeter or abs(signed_area(loop)) < min_area:
                 continue
-            loop = simplify_polyline(loop, simplify_tol, closed=True)
+            tol = simplify_tol
+            # Preserve the outside pass, which sets the clearance to the
+            # outline. Keep the filter at pen scale even on a coarsened grid.
+            if level > start and smooth_radius >= df.cell * 0.5:
+                loop = _smooth_ring(loop, perimeter, smooth_radius)
+                # Retain the samples around narrow turns for tangent fitting.
+                tol = min(tol, smooth_radius * 0.0125)
+            loop = simplify_polyline(loop, tol, closed=True)
             if len(loop) >= 3:
                 loops.append(loop)
-        return len(raw), loops
+        return loops
 
     level_values = []
     level = start
-    while level <= dmax - df.cell * 0.4:
+    while level < dmax:
         level_values.append(level)
         level += spacing
     if not level_values:
@@ -991,25 +1027,19 @@ def concentric_rings(df, spacing, start, min_perimeter=0.0, simplify_tol=None):
     buckets = _cells_crossing(df, level_values)
 
     levels = []
-    prev_raw = None
     last_level = None
     for level, cells in zip(level_values, buckets):
-        raw_count, loops = extract(level, cells)
-        if prev_raw is not None and raw_count > prev_raw * 3 + 2:
-            break                      # sub-cell band shattered — stop here
+        loops = extract(level, cells)
         if loops:
             levels.append(loops)
-            prev_raw = raw_count
             last_level = level
-        elif levels:
-            break
 
     # one gap-filling pass halfway between the last ring and the ridge
     if last_level is not None and dmax - last_level > spacing * 0.75:
         mid = (last_level + dmax) / 2.0
         cells = _cells_crossing(df, [mid])[0]
-        raw_count, loops = extract(mid, cells)
-        if loops and raw_count <= (prev_raw or 1) * 3 + 2:
+        loops = extract(mid, cells)
+        if loops:
             levels.append(loops)
 
     return levels
@@ -1360,44 +1390,86 @@ def _generate_bezier(pts, first, last, u, t1, t2):
     return (P0, _vadd(P0, _vmul(t1, a_l)), _vadd(P3, _vmul(t2, a_r)), P3)
 
 
-def _max_error(pts, first, last, bez, u):
+def _fit_error(pts, first, last, bez, u):
+    """Bound how far the cubic strays from the polyline between vertices."""
+    d0 = _vsub(bez[1], bez[0])
+    d1 = _vsub(bez[2], bez[1])
+    d2 = _vsub(bez[3], bez[2])
+
+    def tangent(t):
+        # The derivative divided by three gives the handle of a subcurve
+        # after scaling by the subcurve's parameter span.
+        s = 1.0 - t
+        return _vadd(_vadd(_vmul(d0, s * s), _vmul(d1, 2.0 * s * t)),
+                     _vmul(d2, t * t))
+
+    left_tangent = d0
+    left_error = (0.0, 0.0)
     max_d2 = 0.0
     split = (first + last) // 2
-    for i in range(1, last - first):
-        s = _bezier_eval(bez, u[i])
-        d2 = (pts[first + i][0] - s[0]) ** 2 + (pts[first + i][1] - s[1]) ** 2
-        if d2 > max_d2:
-            max_d2 = d2
-            split = first + i
-    return math.sqrt(max_d2), split
+    for i in range(1, len(u)):
+        t = u[i]
+        span = t - u[i - 1]
+        point = pts[first + i]
+        right_tangent = tangent(t)
+        right_error = _vsub(_bezier_eval(bez, t), point)
+        line_handle = _vmul(_vsub(point, pts[first + i - 1]), 1.0 / 3.0)
+        # The difference between this subcurve and its line segment is
+        # itself a cubic, bounded by the convex hull of its controls.
+        left_handle = _vsub(_vmul(left_tangent, span), line_handle)
+        right_handle = _vsub(_vmul(right_tangent, span), line_handle)
+        errors = (left_error, _vadd(left_error, left_handle),
+                  _vsub(right_error, right_handle), right_error)
+        for j, error in enumerate(errors):
+            error_d2 = _vdot(error, error)
+            if error_d2 > max_d2:
+                max_d2 = error_d2
+                split = first + i - (1 if j < 2 else 0)
+        left_tangent, left_error = right_tangent, right_error
+    return math.sqrt(max_d2), max(first + 1, min(last - 1, split))
+
+
+def _bounded_handle(tangent, chord, tol):
+    """A chord-length handle shortened to keep its normal offset within tol."""
+    length = math.hypot(*chord) / 3.0
+    offset = abs(chord[0] * tangent[1] - chord[1] * tangent[0]) / 3.0
+    if offset > tol:
+        length *= tol / offset
+    return _vmul(tangent, length)
 
 
 def _fit_recursive(pts, first, last, t1, t2, tol, depth=0):
     n = last - first + 1
-    if n < 2:
-        return []
     if n == 2:
-        P0, P3 = pts[first], pts[last]
-        a = _dist(P3, P0) / 3.0
-        return [(P0, _vadd(P0, _vmul(t1, a)), _vadd(P3, _vmul(t2, a)), P3)]
+        a, b = pts[first], pts[last]
+        # Shorten the handles to stay within tolerance of the chord while
+        # sharing a tangent with the curves on either side.
+        chord = _vsub(b, a)
+        return [(a, _vadd(a, _bounded_handle(t1, chord, tol)),
+                 _vadd(b, _bounded_handle(t2, chord, tol)), b)]
 
-    u = _chord_param(pts, first, last)
-    bez = _generate_bezier(pts, first, last, u, t1, t2)
-    err, split = _max_error(pts, first, last, bez, u)
-    if err < tol:
-        return [bez]
+    if depth < 24:
+        u = _chord_param(pts, first, last)
+        bez = _generate_bezier(pts, first, last, u, t1, t2)
+        err, split = _fit_error(pts, first, last, bez, u)
+        if err <= tol:
+            return [bez]
+    else:
+        split = (first + last) // 2
 
-    if depth > 24 or split <= first or split >= last:
-        return [
-            (pts[first + i], pts[first + i], pts[first + i + 1], pts[first + i + 1])
-            for i in range(n - 1)
-        ]
-
-    t_mid = _vunit(_vsub(pts[split - 1], pts[split + 1]))
+    t_mid = _fit_tangent(pts[split - 1], pts[split], pts[split + 1])
     return (
-        _fit_recursive(pts, first, split, t1, t_mid, tol, depth + 1)
-        + _fit_recursive(pts, split, last, _vneg(t_mid), t2, tol, depth + 1)
+        _fit_recursive(pts, first, split, t1, _vneg(t_mid), tol, depth + 1)
+        + _fit_recursive(pts, split, last, t_mid, t2, tol, depth + 1)
     )
+
+
+def _fit_tangent(before, point, after):
+    # Bisect the two directions so a long edge cannot pull the tangent
+    # backwards along a much shorter neighbour.
+    incoming = _vunit(_vsub(point, before))
+    outgoing = _vunit(_vsub(after, point))
+    return _vunit(_vadd(incoming, outgoing))
 
 
 def fit_beziers(points, tol, closed=False):
@@ -1406,11 +1478,17 @@ def fit_beziers(points, tol, closed=False):
     so the join stays smooth."""
     if len(points) < 2:
         return []
-    if len(points) == 2:
-        P0, P3 = points
-        return [(P0, P0, P3, P3)]
+    tol = max(0.0, tol)
+    cleaned = [points[0]]
+    for point in points[1:]:
+        if _dist(cleaned[-1], point) > EPS:
+            cleaned.append(point)
+    points = cleaned
+    if len(points) < 2:
+        return []
     if closed and len(points) >= 3:
-        t1 = _vunit(_vsub(points[1], points[-2]))
+        points[-1] = points[0]
+        t1 = _fit_tangent(points[-2], points[0], points[1])
         t2 = _vneg(t1)
     else:
         t1 = _vunit(_vsub(points[1], points[0]))
@@ -1434,13 +1512,15 @@ def chains_to_path_d(chains, smooth=False, fit_tol=0.05):
         if len(ch) < 2:
             continue
         closed = len(ch) > 3 and _dist(ch[0], ch[-1]) <= EPS
-        parts.append("M {:.4f},{:.4f}".format(ch[0][0], ch[0][1]))
         if smooth and len(ch) >= 3:
+            # Keep short handles distinct from their nodes after rounding.
+            parts.append("M {:.8f},{:.8f}".format(*ch[0]))
             for _, P1, P2, P3 in fit_beziers(ch, fit_tol, closed=closed):
                 parts.append(
-                    "C {:.4f},{:.4f} {:.4f},{:.4f} {:.4f},{:.4f}".format(
+                    "C {:.8f},{:.8f} {:.8f},{:.8f} {:.8f},{:.8f}".format(
                         P1[0], P1[1], P2[0], P2[1], P3[0], P3[1]))
         else:
+            parts.append("M {:.4f},{:.4f}".format(*ch[0]))
             for x, y in ch[1:]:
                 parts.append("L {:.4f},{:.4f}".format(x, y))
         if closed:
@@ -1532,8 +1612,12 @@ def generate_fill(region, mode, pen_width, spacing, angle=45.0,
         if df.max_value() <= start:
             return too_small
         if mode in ("concentric", "spiral"):
+            # Keep the smoothing local to each inset and at pen scale when
+            # the rings are spaced far apart.
+            radius = min(spacing * 0.6, 2.0 * pen_width)
             levels = concentric_rings(df, spacing, start,
-                                      min_perimeter=pen_width * 2.0)
+                                      min_perimeter=pen_width * 2.0,
+                                      smooth_radius=radius if mode == "concentric" else 0.0)
             if mode == "concentric":
                 # bake the closure into the points so rings survive
                 # re-ordering / reversal in the optimizer intact

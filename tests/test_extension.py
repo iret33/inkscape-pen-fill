@@ -2,6 +2,8 @@
 document) and check the emitted document. Requires the `inkex` package
 (pip install inkex — no Inkscape installation needed)."""
 
+import io
+import math
 import os
 import re
 import subprocess
@@ -9,7 +11,7 @@ import sys
 
 import pytest
 
-pytest.importorskip("inkex")
+inkex = pytest.importorskip("inkex")
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -77,6 +79,91 @@ def test_mode_produces_fill_in_bbox(tmp_path, mode):
     for x, y in pts:
         # donut bbox is (10,15)-(60,65); allow curve-fit slack
         assert 8.0 <= x <= 62.0 and 13.0 <= y <= 67.0
+
+
+def concentric_path(tmp_path, d, pen, spacing, connect=True):
+    source = ('<svg xmlns="http://www.w3.org/2000/svg" '
+              'width="210mm" height="297mm" viewBox="0 0 210 297">'
+              f'<path id="shape" d="{d}"/></svg>')
+    svg, stderr = run_extension(
+        tmp_path, ["--fill_mode=concentric", f"--pen_size={pen}",
+                   f"--spacing_factor={spacing}", "--outline=true",
+                   f"--connect={str(connect).lower()}"], ids=("shape",),
+        source=source)
+    root = inkex.load_svg(io.BytesIO(svg.encode())).getroot()
+    groups = root.xpath('//*[@data-penfill-source="shape"]')
+    assert len(groups) == 1, stderr
+    return groups[0][0]
+
+
+def concentric_subpaths(tmp_path, d, pen, spacing, connect=True):
+    path = concentric_path(tmp_path, d, pen, spacing, connect)
+    subpaths = path.path.to_superpath()
+    assert path.get("d").count("Z") == len(subpaths)
+    inkex.bezier.cspsubdiv(subpaths, 0.001)
+    return [[tuple(node[1]) for node in subpath] for subpath in subpaths]
+
+
+BENT_STRIP = ("m 4.6213354,1.2543043 -2.634766,2.634766 V 8.840242 "
+              "h 0.951172 V 4.2816483 l 2.355469,-2.355469 z")
+
+
+def test_concentric_ellipse_has_smooth_nodes(tmp_path):
+    d = "M 15,70 A 5,64 0 1 1 5,70 A 5,64 0 1 1 15,70 Z"
+    path = concentric_path(tmp_path, d, 0.3, 10 / 3)
+    rings = 0
+    for command in path.path:
+        if command.letter == "M":
+            start = command.args
+            curves = []
+        elif command.letter == "C":
+            curves.append(command.args)
+        else:
+            assert command.letter == "Z"
+            assert curves[-1][4:] == start
+            for current, following in zip(curves, curves[1:] + curves[:1]):
+                x, y = current[4:]
+                ix, iy = x - current[2], y - current[3]
+                ox, oy = following[0] - x, following[1] - y
+                assert math.hypot(ix, iy) > 0 and math.hypot(ox, oy) > 0
+                assert ix * ox + iy * oy > 0
+                assert abs(ix * oy - iy * ox) < 1e-4 * math.hypot(ix, iy) * math.hypot(ox, oy)
+            rings += 1
+    assert rings >= 5
+
+
+@pytest.mark.parametrize("pen,spacing", [(0.05, 2.0), (0.1, 1.0)])
+def test_concentric_curves_stay_inside_bent_strip(tmp_path, pen, spacing):
+    from penfill_core import Region, _dist_to_loop
+
+    outline = [tuple(node[1]) for node in
+               inkex.Path(BENT_STRIP).to_superpath()[0][:-1]]
+    region = Region([outline])
+    rings = concentric_subpaths(tmp_path, BENT_STRIP, pen, spacing)
+    assert len(rings) == 5
+    for ring in rings:
+        for point in ring:
+            assert region.contains(*point)
+            assert _dist_to_loop(point, outline) >= pen * 0.5 - 0.01
+
+
+def test_close_concentric_rings_stay_separate(tmp_path):
+    rings = concentric_subpaths(tmp_path, BENT_STRIP, 0.05, 0.5)
+    assert len(rings) > 10
+
+
+def test_concentric_rings_continue_in_both_lobes_after_split(tmp_path):
+    d = ("m 10.720396,6.1871119 c -5.5207679,1.4481251 -7.5297055,3.8780491 "
+         "0.935951,3.6796726 2.775928,-0.065049 -0.129694,6.8532025 "
+         "-0.472948,5.8763505 -1.122318,-3.19396 -6.9615894,-4.37116 "
+         "-6.9615894,-7.0688303 0,-2.6976702 2.9296233,-2.1704996 "
+         "3.2217156,-3.9667557 1.1223283,-6.9018898 7.4263588,0.3911316 "
+         "3.2768708,1.4795629 z")
+    rings = concentric_subpaths(tmp_path, d, 0.05, 2.0, connect=False)
+    assert any(min(y for _, y in ring) < 3 and max(y for _, y in ring) > 14
+               for ring in rings)
+    assert sum(max(y for _, y in ring) < 6.5 for ring in rings) >= 10
+    assert sum(min(y for _, y in ring) > 10 for ring in rings) >= 10
 
 
 def test_keep_original_false_removes_source(tmp_path):
