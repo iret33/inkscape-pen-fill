@@ -114,6 +114,7 @@ class PenFill(inkex.EffectExtension):
         pars.add_argument("--fill_mode", type=str, default="concentric")
         pars.add_argument("--pen_size", type=float, default=0.5)
         pars.add_argument("--spacing_factor", type=float, default=1.0)
+        pars.add_argument("--fill_ring_gaps", type=inkex.Boolean, default=False)
         pars.add_argument("--angle", type=float, default=45.0)
         pars.add_argument("--shape_offset", type=float, default=0.0)
         pars.add_argument("--outline", type=inkex.Boolean, default=False)
@@ -289,16 +290,19 @@ class PenFill(inkex.EffectExtension):
             connect=opt.connect,
             outline=opt.outline,
             shape_offset=shape_offset,
+            fill_ring_gaps=opt.fill_ring_gaps,
         )
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))
 
-        # Keep closed concentric rings as distinct strokes, even if their
-        # start points are close enough for the optimizer to join them.
-        join_tol = 0.0 if opt.fill_mode == "concentric" else JOIN_TOLERANCE_MM * mm
+        concentric = opt.fill_mode == "concentric"
+        # Preserve rings and open gap lines as independent strokes.
+        join_tol = 0.0 if concentric else JOIN_TOLERANCE_MM * mm
+        gap_fill = concentric and opt.fill_ring_gaps
         chains, _, stats = core.optimize_order(result.chains, join_tol)
         d = core.chains_to_path_d(chains, smooth=result.smooth,
-                                  fit_tol=max(pen * 0.08, 0.005))
+                                  fit_tol=max(pen * 0.08, 0.005),
+                                  smooth_open=not gap_fill)
         if not d:
             return None
 

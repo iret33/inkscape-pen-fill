@@ -17,6 +17,8 @@
             <param name="pen_size" type="float" precision="3" min="0.05" max="20.0" gui-text="Pen width (mm):">0.5</param>
             <param name="spacing_factor" type="float" precision="2" min="0.5" max="20.0" gui-text="Line spacing (× pen width):"
                    gui-description="1.0 = lines just touch for solid coverage. Bigger = lighter tone.">1.0</param>
+            <param name="fill_ring_gaps" type="bool" gui-text="Fill narrow gaps between rings"
+                   gui-description="Concentric rings only. Adds open strokes in narrow areas where another ring does not fit.">false</param>
             <param name="angle" type="float" precision="1" min="-180.0" max="180.0" gui-text="Line angle (°):"
                    gui-description="Direction of hatch, cross-hatch and wave lines.">45.0</param>
             <param name="shape_offset" type="float" precision="3" min="-1000.0" max="1000.0" gui-text="Shape offset (mm):"

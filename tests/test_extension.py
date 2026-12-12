@@ -137,6 +137,26 @@ def test_concentric_rings_continue_in_both_lobes_after_split(tmp_path):
     assert sum(min(y for _, y in ring) > 10 for ring in rings) >= 10
 
 
+def test_concentric_gap_checkbox_adds_open_svg_subpaths(tmp_path):
+    source = FIXTURE.replace(
+        '<g id="extras">',
+        '<path id="arms" d="M 30,8 H 34.7 V 20.5 H 44.85 V 40 H 34.7 '
+        'V 52.5 H 30 V 40 H 19.85 V 20.5 H 30 Z"/><g id="extras">')
+    args = ["--fill_mode=concentric", "--pen_size=1.0"]
+    before, _ = run_extension(tmp_path, args, ids=("arms",), source=source)
+    after, _ = run_extension(tmp_path, args + ["--fill_ring_gaps=true"],
+                             ids=("arms",), source=source)
+    pattern = r'label="penfill concentric arms"[^>]*>\s*<path[^>]*d="([^"]+)"'
+    rings = re.search(pattern, before)[1].split("M ")[1:]
+    subpaths = re.search(pattern, after)[1].split("M ")[1:]
+    assert all(path.strip().endswith("Z") for path in rings)
+    closed = [path for path in subpaths if path.strip().endswith("Z")]
+    lines = [path for path in subpaths if not path.strip().endswith("Z")]
+    assert len(closed) == len(rings)
+    assert len(lines) == 2
+    assert all("L" in path and "C" not in path for path in lines)
+
+
 def test_keep_original_false_removes_source(tmp_path):
     svg, _ = run_extension(
         tmp_path, ["--fill_mode=hatch", "--keep_original=false"])
