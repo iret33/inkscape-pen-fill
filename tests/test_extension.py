@@ -232,9 +232,9 @@ def test_density_from_fill_darker_is_denser(tmp_path):
 def test_concentric_gap_checkbox_adds_open_svg_subpaths(tmp_path):
     source = FIXTURE.replace(
         '<g id="extras">',
-        '<path id="arms" d="M 30,8 H 34.7 V 20.5 H 44.85 V 40 H 34.7 '
+        '<path id="arms" d="M 30,8 H 33.2 V 20.5 H 44.85 V 40 H 33.2 '
         'V 52.5 H 30 V 40 H 19.85 V 20.5 H 30 Z"/><g id="extras">')
-    args = ["--fill_mode=concentric", "--pen_size=1.0"]
+    args = ["--fill_mode=concentric", "--pen_size=1.0", "--spacing_factor=1.3"]
     before, _ = run_extension(tmp_path, args, ids=("arms",), source=source)
     after, _ = run_extension(tmp_path, args + ["--fill_ring_gaps=true"],
                              ids=("arms",), source=source)
@@ -244,7 +244,7 @@ def test_concentric_gap_checkbox_adds_open_svg_subpaths(tmp_path):
     assert all(path.strip().endswith("Z") for path in rings)
     closed = [path for path in subpaths if path.strip().endswith("Z")]
     lines = [path for path in subpaths if not path.strip().endswith("Z")]
-    assert 0 < len(rings) - len(closed) <= 1    # at most a thin centre loop
+    assert 0 < len(rings) - len(closed) <= 1    # a thin centre loop
     assert len(lines) >= 2                        # one down each arm
 
 
