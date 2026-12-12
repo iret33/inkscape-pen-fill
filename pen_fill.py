@@ -272,8 +272,10 @@ class PenFill(inkex.EffectExtension):
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))
 
-        chains, _, stats = core.optimize_order(result.chains,
-                                               JOIN_TOLERANCE_MM * mm)
+        # Keep closed concentric rings as distinct strokes, even if their
+        # start points are close enough for the optimizer to join them.
+        join_tol = 0.0 if opt.fill_mode == "concentric" else JOIN_TOLERANCE_MM * mm
+        chains, _, stats = core.optimize_order(result.chains, join_tol)
         d = core.chains_to_path_d(chains, smooth=result.smooth,
                                   fit_tol=max(pen * 0.08, 0.005))
         if not d:
