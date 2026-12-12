@@ -15,6 +15,7 @@ and document output.
 import inkex
 from inkex import Group, PathElement
 from inkex.bezier import cspsubdiv
+from inkex.units import convert_unit
 
 import penfill_core as core
 
@@ -85,6 +86,22 @@ def _fill_source(elem):
     return None
 
 
+def _user_units_per_mm(svg):
+    """Root viewBox units per millimetre on the page."""
+    width, height = svg.get_viewbox()[2:]
+    page_width = convert_unit(svg.get("width"), "mm")
+    page_height = convert_unit(svg.get("height"), "mm")
+    scales = [side / length for side, length in
+              ((width, page_width), (height, page_height))
+              if side > 0 and length > 0]
+    if not scales:
+        return convert_unit("1mm", "px")
+    # The default viewBox fit is "meet"; "slice" uses the other axis.
+    if "slice" in svg.get("preserveAspectRatio", "").split():
+        return min(scales)
+    return max(scales)
+
+
 # ----------------------------------------------------------------------
 # The extension
 # ----------------------------------------------------------------------
@@ -98,6 +115,7 @@ class PenFill(inkex.EffectExtension):
         pars.add_argument("--pen_size", type=float, default=0.5)
         pars.add_argument("--spacing_factor", type=float, default=1.0)
         pars.add_argument("--angle", type=float, default=45.0)
+        pars.add_argument("--shape_offset", type=float, default=0.0)
         pars.add_argument("--outline", type=inkex.Boolean, default=False)
         pars.add_argument("--keep_inside", type=inkex.Boolean, default=True)
         pars.add_argument("--connect", type=inkex.Boolean, default=True)
@@ -256,6 +274,8 @@ class PenFill(inkex.EffectExtension):
             spacing /= tone
 
         mm = self.svg.unittouu("1mm")
+        shape_offset = (opt.shape_offset * _user_units_per_mm(self.svg)
+                        if opt.shape_offset else 0.0)
         result = core.generate_fill(
             region,
             opt.fill_mode,
@@ -268,6 +288,7 @@ class PenFill(inkex.EffectExtension):
             edge_gap=(pen * 0.5 if opt.keep_inside else 0.0),
             connect=opt.connect,
             outline=opt.outline,
+            shape_offset=shape_offset,
         )
         for warning in result.warnings:
             inkex.errormsg("<{}>: {}".format(name, warning))
